@@ -114,6 +114,8 @@ test("QA#5: fallback distinguishes make it two vs add one more and handles yes/n
   const r2 = runDet("add one more");
   assert.equal(commerce.viewCart(user).cart.items[0].quantity, 3);
   assert.ok(r2.pendingConfirmation?.confirmationId);
+  // Simulate UI having displayed r2's checkout card
+  (commerce as unknown as { db: { confirmations: Map<string, { presented: boolean }> } }).db.confirmations.get(r2.pendingConfirmation!.confirmationId)!.presented = true;
 
   // Decline does not place order
   const r3 = runDet("no, don't place it yet");

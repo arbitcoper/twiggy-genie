@@ -83,7 +83,12 @@ test("Confirmation: ETA question, conditional, and edit replies leave order unpl
   // Decline then fresh preview then confirm places exactly 1 order
   runDet(user, "no, wait");
   assert.equal(commerce.listOrders(user).orders.length, 0);
-  commerce.previewOrder(user);
+  const freshPreview = commerce.previewOrder(user);
+  const { db } = setup();
+  void db;
+  // Mark preview as already presented to simulate a rendered checkout card
+  const storeRef = (commerce as unknown as { db: { confirmations: Map<string, { presented: boolean }> } }).db;
+  storeRef.confirmations.get(freshPreview.confirmation_id)!.presented = true;
   runDet(user, "yes, confirm");
   assert.equal(commerce.listOrders(user).orders.length, 1);
   sim.stopAll();

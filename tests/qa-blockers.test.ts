@@ -166,6 +166,7 @@ test("Blocker 2: ₹2000 needs 1 approval; ₹2001/₹2521 needs 2 separate appr
   assert.equal(preview.total, 2521);
   assert.equal(preview.requires_second_confirmation, true);
   assert.ok(preview.second_confirmation_id);
+  (commerce as unknown as { db: { confirmations: Map<string, { presented: boolean }> } }).db.confirmations.get(preview.confirmation_id)!.presented = true;
 
   // First affirmative: mocked Gemini tries to supply BOTH IDs right away
   const restore1 = mockGeminiSequence([
@@ -232,6 +233,7 @@ test("Blocker 2b: mocked provider timeout after place_order preserves toolTrace 
   const user = makeUser({ budget: 1000 });
   commerce.addToCart(user, { dish_id: "D0001", quantity: 1 });
   const preview = commerce.previewOrder(user);
+  (commerce as unknown as { db: { confirmations: Map<string, { presented: boolean }> } }).db.confirmations.get(preview.confirmation_id)!.presented = true;
 
   const origKey = CONFIG.geminiApiKey;
   const origOai = CONFIG.openaiApiKey;
