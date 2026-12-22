@@ -93,6 +93,9 @@ export interface OrderConfirmation {
   requiresSecondConfirmation: boolean;
   secondConfirmationId?: string;
   approvalStage: number; // 0 = awaiting approval, 1 = first approval granted (high-value needs 2nd), 2 = ready
+  presented: boolean; // true only once the preview was actually returned to the user
+  firstApprovalTurnKey?: string; // binds first approval to one distinct user turn
+  secondPromptPresented?: boolean; // true only once the 2nd-confirm prompt was actually returned
   createdAt: number;
   expiresAt: number;
   used: boolean;

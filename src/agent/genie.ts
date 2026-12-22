@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { CONFIG, resolveAddressCoordinates } from "../config.js";
 import type { DataStore } from "../db/store.js";
 import { extractExcludedAllergens, findAllergenConflicts } from "../lib/allergens.js";
@@ -227,10 +228,43 @@ export class GenieAgent {
     private readonly commerce: CommerceService
   ) {}
 
-  private getActivePendingConfirmation(userId: string) {
-    return [...this.db.confirmations.values()]
-      .filter((c) => c.userId === userId && !c.used && Date.now() <= c.expiresAt)
-      .sort((a, b) => b.createdAt - a.createdAt)[0] ?? null;
+  private getActivePendingConfirmation(userId: string, options?: { requirePresented?: boolean }) {
+    return (
+      [...this.db.confirmations.values()]
+        .filter((c) => {
+          if (c.userId !== userId || c.used || Date.now() > c.expiresAt) return false;
+          if (options?.requirePresented && !c.presented) return false;
+          return true;
+        })
+        .sort((a, b) => b.createdAt - a.createdAt)[0] ?? null
+    );
+  }
+
+  private computeTurnKey(history: ChatMessage[]): string {
+    const raw = history.map((m) => `${m.role}:${m.content.trim()}`).join("|");
+    return crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
+  }
+
+  private formatPreviewFromConf(user: UserProfile, conf: import("../types.js").OrderConfirmation) {
+    const cart = this.commerce.viewCart(user).cart;
+    return {
+      confirmation_id: conf.confirmationId,
+      expires_at: new Date(conf.expiresAt).toISOString(),
+      requires_second_confirmation: conf.requiresSecondConfirmation,
+      second_confirmation_id: conf.secondConfirmationId ?? null,
+      warning: conf.requiresSecondConfirmation
+        ? `Order total is ₹${conf.total} (above ₹${CONFIG.highValueThreshold}). Explicit second confirmation is required.`
+        : null,
+      delivery_address: conf.deliveryAddress,
+      restaurant_id: cart.restaurantId ?? "",
+      restaurant_name: cart.restaurantName,
+      items: cart.items,
+      subtotal: cart.subtotal,
+      tax: cart.tax,
+      delivery_fee: cart.deliveryFee,
+      total: cart.total,
+      estimated_eta_minutes: cart.estimatedEtaMinutes,
+    };
   }
 
   private executeTool(
@@ -239,7 +273,8 @@ export class GenieAgent {
     args: Record<string, unknown>,
     callbacks?: AgentCallbacks,
     latestUserMessage?: string,
-    priorPreviewId?: string | null
+    priorPreviewId?: string | null,
+    turnKey?: string
   ): { ok: boolean; data: unknown; trace: ToolTraceEntry } {
     const start = Date.now();
     let ok = true;
@@ -263,12 +298,25 @@ export class GenieAgent {
         case "view_cart":
           data = this.commerce.viewCart(user);
           break;
-        case "preview_order":
+        case "preview_order": {
+          // On an explicit approval turn where a valid presented preview already exists
+          // and no address override is requested, return that exact preview instead of
+          // superseding it and trapping the user in a PREVIEW_NOT_PRIOR loop.
+          const isApprovalTurn = latestUserMessage !== undefined && isUnambiguousApproval(latestUserMessage);
+          const hasAddrOverride = Boolean(args.delivery_address && String(args.delivery_address).trim());
+          if (isApprovalTurn && priorPreviewId && !hasAddrOverride) {
+            const existing = this.db.confirmations.get(priorPreviewId);
+            if (existing && !existing.used && Date.now() <= existing.expiresAt && existing.presented) {
+              data = this.formatPreviewFromConf(user, existing);
+              break;
+            }
+          }
           data = this.commerce.previewOrder(
             user,
             args.delivery_address ? String(args.delivery_address) : undefined
           );
           break;
+        }
         case "place_order": {
           // Code-enforced approval gate for ALL providers (Gemini, Groq, and fallback)
           if (latestUserMessage !== undefined && !isUnambiguousApproval(latestUserMessage)) {
@@ -279,41 +327,63 @@ export class GenieAgent {
             );
           }
 
-          // MUST approve a preview that was ALREADY presented BEFORE the current turn
+          // MUST approve a preview that was ALREADY PRESENTED to the user BEFORE this turn
           if (!priorPreviewId) {
             throw new CommerceError(
-              "Order was NOT placed because no preview was shown to the user before this turn. Show the preview first and wait for the user's explicit approval in a later turn.",
+              "Order was NOT placed because no preview was presented to the user before this turn. Show the preview first and wait for the user's explicit approval in a later turn.",
               400,
               "PRIOR_PREVIEW_REQUIRED"
             );
           }
 
-          const requestedConfId = String(args.confirmation_id ?? "").trim();
-          if (requestedConfId !== priorPreviewId) {
+          // Resolve the already-presented preview from server-side state so chat works even
+          // when the LLM omits or picks a wrong/stale confirmation_id from conversation prose.
+          const conf = this.db.confirmations.get(priorPreviewId);
+          if (!conf || conf.userId !== user.id || conf.used || !conf.presented) {
             throw new CommerceError(
-              "Order was NOT placed because the confirmation_id does not match the preview shown before this turn. Show the new preview and wait for approval in a later turn.",
+              "Order was NOT placed because the previously presented preview is no longer active. Show a fresh preview and wait for approval.",
               400,
-              "PREVIEW_NOT_PRIOR"
+              "PRIOR_PREVIEW_REQUIRED"
+            );
+          }
+          if (Date.now() > conf.expiresAt) {
+            throw new CommerceError(
+              "This confirmation_id has expired. Call preview_order to get a new one.",
+              400,
+              "CONFIRMATION_EXPIRED"
             );
           }
 
-          // Track server-side approval stages for high-value orders (> ₹2,000)
-          const conf = this.db.confirmations.get(priorPreviewId);
-          if (conf && conf.requiresSecondConfirmation && conf.approvalStage < 1) {
-            conf.approvalStage = 1;
-            throw new CommerceError(
-              `Order total is ₹${conf.total} (above ₹${CONFIG.highValueThreshold}). First approval recorded—ask the user to explicitly confirm this high-value amount a SECOND time in a separate message before placing the order.`,
-              400,
-              "SECOND_CONFIRMATION_REQUIRED",
-              { total: conf.total, approvalStage: 1 }
-            );
+          // High-value (> ₹2,000): enforce TWO DISTINCT user turns server-side!
+          if (conf.requiresSecondConfirmation) {
+            const currentTurn = turnKey ?? "";
+            if (conf.approvalStage < 1) {
+              conf.approvalStage = 1;
+              conf.firstApprovalTurnKey = currentTurn;
+              conf.secondPromptPresented = false;
+              throw new CommerceError(
+                `Order total is ₹${conf.total} (above ₹${CONFIG.highValueThreshold}). First approval recorded—ask the user to explicitly confirm this high-value amount a SECOND time in a separate message before placing the order.`,
+                400,
+                "SECOND_CONFIRMATION_REQUIRED",
+                { total: conf.total, approvalStage: 1 }
+              );
+            }
+            if (
+              (conf.firstApprovalTurnKey && currentTurn === conf.firstApprovalTurnKey) ||
+              !conf.secondPromptPresented
+            ) {
+              throw new CommerceError(
+                `Order total is ₹${conf.total} (above ₹${CONFIG.highValueThreshold}). Waiting for a separate SECOND explicit approval from the user before placing the order.`,
+                400,
+                "SECOND_CONFIRMATION_REQUIRED",
+                { total: conf.total, approvalStage: 1 }
+              );
+            }
           }
 
           data = this.commerce.placeOrder(user, {
-            confirmation_id: requestedConfId,
-            second_confirmation_id: args.second_confirmation_id
-              ? String(args.second_confirmation_id)
-              : conf?.secondConfirmationId,
+            confirmation_id: conf.confirmationId,
+            second_confirmation_id: conf.secondConfirmationId,
             delivery_address: args.delivery_address ? String(args.delivery_address) : undefined,
           });
           break;
@@ -371,8 +441,28 @@ export class GenieAgent {
   ): Promise<AgentRunResult> {
     const startMs = Date.now();
     const latestText = history[history.length - 1]?.content?.trim() ?? "";
-    // Snapshot any active preview shown BEFORE this turn began (approval can ONLY bind to this ID)
-    const priorPreviewId = this.getActivePendingConfirmation(user.id)?.confirmationId ?? null;
+    const turnKey = this.computeTurnKey(history);
+    // Snapshot ONLY an active preview that was ALREADY PRESENTED to the user before this turn
+    const priorPreviewId =
+      this.getActivePendingConfirmation(user.id, { requirePresented: true })?.confirmationId ?? null;
+
+    const markPresented = (res: AgentRunResult): AgentRunResult => {
+      if (res.pendingConfirmation?.confirmationId) {
+        const conf = this.db.confirmations.get(res.pendingConfirmation.confirmationId);
+        if (conf && !conf.used) {
+          conf.presented = true;
+          if (conf.requiresSecondConfirmation && conf.approvalStage >= 1) {
+            conf.secondPromptPresented = true;
+          }
+        }
+      } else if (priorPreviewId) {
+        const conf = this.db.confirmations.get(priorPreviewId);
+        if (conf && !conf.used && conf.requiresSecondConfirmation && conf.approvalStage >= 1) {
+          conf.secondPromptPresented = true;
+        }
+      }
+      return res;
+    };
 
     // Extract & persist one-time allergen exclusions and lower budget caps across turns
     const newExclusions = extractExcludedAllergens(latestText);
@@ -402,7 +492,9 @@ export class GenieAgent {
 
     if (CONFIG.geminiApiKey) {
       try {
-        return await this.runWithGemini(user, systemPrompt, history, wrappedCallbacks, startMs, priorPreviewId);
+        return markPresented(
+          await this.runWithGemini(user, systemPrompt, history, wrappedCallbacks, startMs, priorPreviewId, turnKey)
+        );
       } catch (err) {
         console.warn("[GenieAgent] Gemini failed:", err instanceof Error ? err.message : err);
         if (alreadyMutated) {
@@ -420,14 +512,16 @@ export class GenieAgent {
         }
         capturedTrace = [];
         if (!CONFIG.openaiApiKey) {
-          return this.runFallback(user, history, callbacks, startMs, err);
+          return markPresented(this.runFallback(user, history, callbacks, startMs, err));
         }
       }
     }
 
     if (CONFIG.openaiApiKey) {
       try {
-        return await this.runWithOpenAiCompat(user, systemPrompt, history, wrappedCallbacks, startMs, priorPreviewId);
+        return markPresented(
+          await this.runWithOpenAiCompat(user, systemPrompt, history, wrappedCallbacks, startMs, priorPreviewId, turnKey)
+        );
       } catch (err) {
         console.warn("[GenieAgent] OpenAI-compat failed:", err instanceof Error ? err.message : err);
         if (alreadyMutated) {
@@ -443,11 +537,11 @@ export class GenieAgent {
             pendingConfirmation: null,
           };
         }
-        return this.runFallback(user, history, callbacks, startMs, err);
+        return markPresented(this.runFallback(user, history, callbacks, startMs, err));
       }
     }
 
-    return this.runFallback(user, history, callbacks, startMs);
+    return markPresented(this.runFallback(user, history, callbacks, startMs));
   }
 
   private async runWithGemini(
@@ -456,7 +550,8 @@ export class GenieAgent {
     history: ChatMessage[],
     callbacks: AgentCallbacks | undefined,
     startMs: number,
-    priorPreviewId: string | null = null
+    priorPreviewId: string | null = null,
+    turnKey = ""
   ): Promise<AgentRunResult> {
     const toolTrace: ToolTraceEntry[] = [];
     let pendingConfirmation: AgentRunResult["pendingConfirmation"] = null;
@@ -527,7 +622,15 @@ export class GenieAgent {
       const responseParts: Array<Record<string, unknown>> = [];
       const latestUserMessage = history[history.length - 1]?.content ?? "";
       for (const call of calls) {
-        const exec = this.executeTool(user, call.name, call.args ?? {}, callbacks, latestUserMessage, priorPreviewId);
+        const exec = this.executeTool(
+          user,
+          call.name,
+          call.args ?? {},
+          callbacks,
+          latestUserMessage,
+          priorPreviewId,
+          turnKey
+        );
         toolTrace.push(exec.trace);
         if (call.name === "preview_order" && exec.ok) {
           const preview = exec.data as {
@@ -576,7 +679,8 @@ export class GenieAgent {
     history: ChatMessage[],
     callbacks: AgentCallbacks | undefined,
     startMs: number,
-    priorPreviewId: string | null = null
+    priorPreviewId: string | null = null,
+    turnKey = ""
   ): Promise<AgentRunResult> {
     const toolTrace: ToolTraceEntry[] = [];
     let pendingConfirmation: AgentRunResult["pendingConfirmation"] = null;
@@ -653,7 +757,15 @@ export class GenieAgent {
         } catch {
           parsedArgs = {};
         }
-        const exec = this.executeTool(user, call.function.name, parsedArgs, callbacks, latestUserMessage, priorPreviewId);
+        const exec = this.executeTool(
+          user,
+          call.function.name,
+          parsedArgs,
+          callbacks,
+          latestUserMessage,
+          priorPreviewId,
+          turnKey
+        );
         toolTrace.push(exec.trace);
         if (call.function.name === "preview_order" && exec.ok) {
           const preview = exec.data as {
@@ -785,21 +897,40 @@ export class GenieAgent {
     }
 
     if (isUnambiguousApproval(latest)) {
-      const latestConf = this.getActivePendingConfirmation(user.id);
+      const turnKey = this.computeTurnKey(history);
+      const latestConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
       if (!latestConf) {
         return finish("There's no active order preview to confirm right now. Add a dish or preview your cart first.");
       }
-      if (latestConf.requiresSecondConfirmation && latestConf.approvalStage < 1) {
-        latestConf.approvalStage = 1;
-        pendingConfirmation = {
-          confirmationId: latestConf.confirmationId,
-          secondConfirmationId: latestConf.secondConfirmationId,
-          requiresSecondConfirmation: true,
-          total: latestConf.total,
-        };
-        return finish(
-          `This order is **₹${latestConf.total}** (above ₹${CONFIG.highValueThreshold}). Please confirm a second time in a separate message to place it.`
-        );
+      if (latestConf.requiresSecondConfirmation) {
+        if (latestConf.approvalStage < 1) {
+          latestConf.approvalStage = 1;
+          latestConf.firstApprovalTurnKey = turnKey;
+          latestConf.secondPromptPresented = false;
+          pendingConfirmation = {
+            confirmationId: latestConf.confirmationId,
+            secondConfirmationId: latestConf.secondConfirmationId,
+            requiresSecondConfirmation: true,
+            total: latestConf.total,
+          };
+          return finish(
+            `This order is **₹${latestConf.total}** (above ₹${CONFIG.highValueThreshold}). Please confirm a second time in a separate message to place it.`
+          );
+        }
+        if (
+          (latestConf.firstApprovalTurnKey && turnKey === latestConf.firstApprovalTurnKey) ||
+          !latestConf.secondPromptPresented
+        ) {
+          pendingConfirmation = {
+            confirmationId: latestConf.confirmationId,
+            secondConfirmationId: latestConf.secondConfirmationId,
+            requiresSecondConfirmation: true,
+            total: latestConf.total,
+          };
+          return finish(
+            `Waiting for your separate second confirmation for **₹${latestConf.total}** before placing the order.`
+          );
+        }
       }
       const placeExec = this.executeTool(
         user,
@@ -810,7 +941,8 @@ export class GenieAgent {
         },
         callbacks,
         latest,
-        latestConf.confirmationId
+        latestConf.confirmationId,
+        turnKey
       );
       toolTrace.push(placeExec.trace);
       if (!placeExec.ok) return finish((placeExec.data as { error: string }).error);

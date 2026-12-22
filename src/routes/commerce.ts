@@ -108,7 +108,12 @@ export function createCommerceRouter(
 
   router.post("/orders/preview", auth, (req: AuthenticatedRequest, res) => {
     try {
-      res.json(commerce.previewOrder(req.user!, req.body?.delivery_address));
+      const preview = commerce.previewOrder(req.user!, req.body?.delivery_address);
+      const record = db.confirmations.get(preview.confirmation_id);
+      if (record) {
+        record.presented = true;
+      }
+      res.json(preview);
     } catch (err) {
       handleError(err, res);
     }

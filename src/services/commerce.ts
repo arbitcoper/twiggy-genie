@@ -564,6 +564,7 @@ export class CommerceService {
       requiresSecondConfirmation: secondConfirmRequired,
       secondConfirmationId,
       approvalStage: 0,
+      presented: false,
       createdAt: Date.now(),
       expiresAt: Date.now() + CONFIG.confirmationTtlMs,
       used: false,
