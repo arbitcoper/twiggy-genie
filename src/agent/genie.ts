@@ -648,6 +648,22 @@ export class GenieAgent {
     const latest = history[history.length - 1]?.content?.trim() ?? "";
     const lower = latest.toLowerCase();
 
+    // Ensure session exclusions and caps are applied even if runFallback is called directly
+    const newlyExcluded = extractExcludedAllergens(latest);
+    if (newlyExcluded.length > 0) {
+      this.commerce.addSessionExclusions(user.id, newlyExcluded);
+    }
+    const statedCapInTurn = extractMaxTotalCap(latest);
+    if (statedCapInTurn !== null) {
+      this.commerce.setSessionBudgetCap(user.id, statedCapInTurn);
+    }
+    const session = this.commerce.getSessionConstraints(user.id);
+    const activeAllergens = [...new Set([...user.allergens, ...session.exclusions])];
+    const effectiveMaxCap =
+      session.maxTotal && user.budget > 0
+        ? Math.min(user.budget, session.maxTotal)
+        : session.maxTotal ?? (user.budget > 0 ? user.budget : undefined);
+
     const finish = (reply: string): AgentRunResult => {
       this.emitReplyChunked(reply, callbacks);
       return {
@@ -661,11 +677,11 @@ export class GenieAgent {
       };
     };
 
-    // 1. Track order
+    // 1. Track / cancel specific order
     const orderMatch = latest.match(/\b(ORD-[A-Z0-9]+)\b/i);
     if (orderMatch && /(track|status|where|cancel)/i.test(lower)) {
       const toolName = /cancel/i.test(lower) ? "cancel_order" : "track_order";
-      const exec = this.executeTool(user, toolName, { order_id: orderMatch[1].toUpperCase() }, callbacks);
+      const exec = this.executeTool(user, toolName, { order_id: orderMatch[1].toUpperCase() }, callbacks, latest);
       toolTrace.push(exec.trace);
       if (!exec.ok) return finish((exec.data as { error: string }).error);
       const order = (exec.data as { order: { orderId: string; status: string; estimatedEtaMinutes: number } }).order;
@@ -678,7 +694,7 @@ export class GenieAgent {
 
     // 2. Cart view
     if (/^(show|view|what'?s in)\s+(my\s+)?cart/i.test(lower)) {
-      const exec = this.executeTool(user, "view_cart", {}, callbacks);
+      const exec = this.executeTool(user, "view_cart", {}, callbacks, latest);
       toolTrace.push(exec.trace);
       const cart = (exec.data as { cart: { items: Array<{ quantity: number; dishName: string; lineTotal: number }>; total: number } }).cart;
       if (cart.items.length === 0) return finish("Your cart is empty right now. What would you like to eat?");
@@ -686,16 +702,27 @@ export class GenieAgent {
       return finish(`Here's your cart:\n${lines}\n\nTotal: **₹${cart.total}**. Would you like to preview and place the order?`);
     }
 
-    // 3. Explicit decline or confirmation handling BEFORE searching/adding
+    // 2b. Answer ETA / question about active cart/preview WITHOUT placing an order
+    if (latest.includes("?") && /\b(eta|delivery\s+time|how\s+long|when\s+will|arrive)\b/i.test(lower)) {
+      const exec = this.executeTool(user, "view_cart", {}, callbacks, latest);
+      toolTrace.push(exec.trace);
+      const cart = (exec.data as { cart: { items: unknown[]; estimatedEtaMinutes: number | null; total: number } }).cart;
+      if (cart.items.length > 0 && cart.estimatedEtaMinutes) {
+        return finish(
+          `Estimated delivery time for your current cart (total **₹${cart.total}**) is **~${cart.estimatedEtaMinutes} minutes**. I haven't placed the order yet—say **yes, confirm** when you're ready.`
+        );
+      }
+      return finish("Your cart is empty right now. Once you add a dish, I'll show the exact delivery ETA.");
+    }
+
+    // 3. Explicit decline or UNAMBIGUOUS confirmation handling BEFORE searching/adding
     const isDecline =
       /^(no|nope|cancel|stop|wait|don'?t(\s+place(\s+it)?)?|not\s+yet|hold\s+on)\b/i.test(lower);
     if (isDecline && !orderMatch) {
       return finish("No problem — I haven't placed the order. Let me know if you'd like to change anything or clear your cart.");
     }
 
-    const isConfirm =
-      /^(yes|yep|yeah|sure|ok|okay|confirm|confirm\s+(the\s+)?order|place(\s+the)?\s+order|go\s+ahead)\b/i.test(lower);
-    if (isConfirm) {
+    if (isUnambiguousApproval(latest)) {
       const latestConf = [...this.db.confirmations.values()]
         .filter((c) => c.userId === user.id && !c.used && Date.now() <= c.expiresAt)
         .sort((a, b) => b.createdAt - a.createdAt)[0];
@@ -717,68 +744,214 @@ export class GenieAgent {
         user,
         "place_order",
         { confirmation_id: latestConf.confirmationId },
-        callbacks
+        callbacks,
+        latest
       );
       toolTrace.push(placeExec.trace);
       if (!placeExec.ok) return finish((placeExec.data as { error: string }).error);
-      const order = (placeExec.data as { order: { orderId: string; estimatedEtaMinutes: number } }).order;
+      const order = (placeExec.data as { order: { orderId: string; estimatedEtaMinutes: number; deliveryAddress: string } }).order;
       return finish(
-        `Order **${order.orderId}** placed! Estimated delivery in **~${order.estimatedEtaMinutes} min**.`
+        `Order **${order.orderId}** placed for **${order.deliveryAddress}**! Estimated delivery in **~${order.estimatedEtaMinutes} min**.`
       );
     }
 
-    // 4. Ambiguous requests
-    const cartExec = this.executeTool(user, "view_cart", {}, callbacks);
+    // 4. Read current cart and check if newly added exclusions conflict with existing cart items
+    const cartExec = this.executeTool(user, "view_cart", {}, callbacks, latest);
     toolTrace.push(cartExec.trace);
-    const currentCart = (cartExec.data as { cart: { items: Array<{ dishId: string; dishName: string; quantity: number }>; total: number } }).cart;
+    const currentCart = (
+      cartExec.data as {
+        cart: {
+          restaurantId: string | null;
+          restaurantName: string | null;
+          items: Array<{
+            dishId: string;
+            dishName: string;
+            quantity: number;
+            spiceLevel: number;
+            allergens: string[];
+          }>;
+          total: number;
+        };
+      }
+    ).cart;
 
+    if (newlyExcluded.length > 0 && currentCart.items.length > 0) {
+      const conflicting = currentCart.items.filter(
+        (i) => findAllergenConflicts(newlyExcluded, i.allergens, i.dishName).length > 0
+      );
+      if (conflicting.length > 0 && !/(swap|replace|instead)/i.test(lower)) {
+        const searchExec = this.executeTool(user, "search_restaurants", { city: user.city, limit: 3 }, callbacks, latest);
+        toolTrace.push(searchExec.trace);
+        const alts = ((searchExec.data as { restaurants?: Array<{ name: string; cuisine: string }> }).restaurants) ?? [];
+        const altMsg =
+          alts.length > 0
+            ? ` Compatible options in ${user.city}: ${alts.map((r) => `${r.name} (${r.cuisine})`).join(", ")}.`
+            : "";
+        return finish(
+          `Heads up: **${conflicting.map((c) => c.dishName).join(", ")}** already in your cart conflicts with your exclusion (**${newlyExcluded.join(", ")}**). I won't check out with it.${altMsg} Would you like me to swap it for a safe alternative?`
+        );
+      }
+    }
+
+    // 5. Ambiguous requests
     if (
       /^(something nice|surprise me|anything|food|hungry|dinner|lunch|order food)\.?$/i.test(lower) ||
-      (/^(make it two|double it|add one more)\.?$/i.test(lower) && currentCart.items.length === 0)
+      (/^(make it (two|2|one|1|three|3)|double it|add one more)\.?$/i.test(lower) && currentCart.items.length === 0)
     ) {
       return finish(
         `Could you tell me what cuisine or dish you're in the mood for in ${user.city} (and your preferred spice level or budget)?`
       );
     }
 
-    // 5. Multi-turn quantity edits (distinguish "make it two" vs "add one more" vs "double it")
-    if (/(make it two|make it 2|add one more|one more|double it)/i.test(lower) && currentCart.items.length > 0) {
-      const item = currentCart.items[0];
-      let delta = 0;
-      if (/make it (two|2)/i.test(lower)) {
-        delta = 2 - item.quantity;
-        if (delta <= 0) {
-          return finish(`You already have ${item.quantity}x **${item.dishName}** in your cart.`);
-        }
-      } else if (/(add )?one more/i.test(lower)) {
-        delta = 1;
-      } else {
-        delta = item.quantity; // double it
+    // 6. Less-spicy swap against existing cart item
+    if (/(less spicy|milder|not (?:too |so )?spicy|swap.*spicy)/i.test(lower) && currentCart.items.length > 0 && currentCart.restaurantId) {
+      const targetItem = currentCart.items[0];
+      const maxSpice = Math.max(1, targetItem.spiceLevel - 1);
+      const menuExec = this.executeTool(
+        user,
+        "get_menu",
+        {
+          restaurant_id: currentCart.restaurantId,
+          safe_only: true,
+          max_spice: maxSpice,
+          ...(effectiveMaxCap ? { max_price: effectiveMaxCap } : {}),
+        },
+        callbacks,
+        latest
+      );
+      toolTrace.push(menuExec.trace);
+      const menuDishes = (
+        (menuExec.data as {
+          dishes?: Array<{ id: string; name: string; price: number; spice_level: number; eta_minutes: number }>;
+        }).dishes ?? []
+      ).filter((d) => d.id !== targetItem.dishId && d.spice_level < targetItem.spiceLevel);
+
+      const affordable = effectiveMaxCap
+        ? menuDishes.filter((d) => computePayableTotal(d.price * targetItem.quantity).total <= effectiveMaxCap)
+        : menuDishes;
+
+      if (affordable.length === 0) {
+        return finish(
+          `I couldn't find a milder safe substitute under your constraints at **${currentCart.restaurantName}**, so I kept **${targetItem.quantity}x ${targetItem.dishName}** in your cart (total **₹${currentCart.total}**).`
+        );
       }
 
-      const addExec = this.executeTool(user, "add_to_cart", { dish_id: item.dishId, quantity: delta }, callbacks);
-      toolTrace.push(addExec.trace);
-      if (!addExec.ok) return finish((addExec.data as { error: string }).error);
-      const prevExec = this.executeTool(user, "preview_order", {}, callbacks);
+      affordable.sort((a, b) => a.spice_level - b.spice_level || a.price - b.price);
+      const replacement = affordable[0];
+      // Perform validated replacement inside CommerceService so cart is preserved on failure
+      const prevItems = this.db.getOrCreateCart(user.id).items.map((i) => ({ ...i }));
+      try {
+        this.commerce.updateCartItemQuantity(user, targetItem.dishId, 0);
+        const addExec = this.executeTool(
+          user,
+          "add_to_cart",
+          { dish_id: replacement.id, quantity: targetItem.quantity },
+          callbacks,
+          latest
+        );
+        toolTrace.push(addExec.trace);
+        if (!addExec.ok) {
+          // Restore previous cart cleanly
+          const cart = this.db.getOrCreateCart(user.id);
+          cart.items = prevItems;
+          return finish((addExec.data as { error: string }).error);
+        }
+      } catch (err) {
+        const cart = this.db.getOrCreateCart(user.id);
+        cart.items = prevItems;
+        return finish(err instanceof Error ? err.message : "Could not swap item.");
+      }
+
+      const prevExec = this.executeTool(user, "preview_order", {}, callbacks, latest);
       toolTrace.push(prevExec.trace);
       if (!prevExec.ok) return finish((prevExec.data as { error: string }).error);
-      const p = prevExec.data as { confirmation_id: string; second_confirmation_id: string | null; requires_second_confirmation: boolean; total: number };
+      const p = prevExec.data as {
+        confirmation_id: string;
+        second_confirmation_id: string | null;
+        requires_second_confirmation: boolean;
+        total: number;
+        items: Array<{ quantity: number; dishName: string }>;
+      };
       pendingConfirmation = {
         confirmationId: p.confirmation_id,
         secondConfirmationId: p.second_confirmation_id,
         requiresSecondConfirmation: p.requires_second_confirmation,
         total: p.total,
       };
-      return finish(`Updated **${item.dishName}** to **${item.quantity + delta}x**! Total is **₹${p.total}**. Shall I place this order?`);
+      const finalItem = p.items[0];
+      return finish(
+        `Swapped **${targetItem.dishName}** (spice ${targetItem.spiceLevel}/5) for **${finalItem.quantity}x ${finalItem.dishName}** (spice ${replacement.spice_level}/5). Updated payable total is **₹${p.total}**. Shall I place this order?`
+      );
     }
 
-    // 6. Explicit allergen conflict request check AFTER stripping exclusion phrases like "no peanuts" / "without dairy"
+    // 7. Multi-turn quantity edits (supports BOTH increasing AND reducing, e.g. "make it two" from 3!)
+    const makeItMatch = lower.match(/\bmake it\s+(one|two|three|four|five|\d+)\b/);
+    if ((makeItMatch || /(add one more|one more|double it)/i.test(lower)) && currentCart.items.length > 0) {
+      const item = currentCart.items[0];
+      const wordToNum: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5 };
+      let targetQty = item.quantity;
+      if (makeItMatch) {
+        targetQty = wordToNum[makeItMatch[1]] ?? Number(makeItMatch[1]);
+      } else if (/(add )?one more/i.test(lower)) {
+        targetQty = item.quantity + 1;
+      } else {
+        targetQty = item.quantity * 2; // double it
+      }
+
+      if (targetQty === item.quantity) {
+        return finish(`You already have **${item.quantity}x ${item.dishName}** in your cart (total **₹${currentCart.total}**).`);
+      }
+
+      let updatedCart;
+      try {
+        const res = this.commerce.updateCartItemQuantity(user, item.dishId, targetQty);
+        updatedCart = res.cart;
+        toolTrace.push({
+          tool: "add_to_cart",
+          args: { dish_id: item.dishId, target_quantity: targetQty },
+          resultSummary: `Updated ${item.dishName} quantity to ${updatedCart.items[0]?.quantity ?? 0}`,
+          ok: true,
+          durationMs: 1,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not update quantity.";
+        toolTrace.push({
+          tool: "add_to_cart",
+          args: { dish_id: item.dishId, target_quantity: targetQty },
+          resultSummary: `Blocked: ${msg}`,
+          ok: false,
+          durationMs: 1,
+        });
+        return finish(`${msg} Your cart still has **${item.quantity}x ${item.dishName}** (total **₹${currentCart.total}**).`);
+      }
+
+      const prevExec = this.executeTool(user, "preview_order", {}, callbacks, latest);
+      toolTrace.push(prevExec.trace);
+      if (!prevExec.ok) return finish((prevExec.data as { error: string }).error);
+      const p = prevExec.data as {
+        confirmation_id: string;
+        second_confirmation_id: string | null;
+        requires_second_confirmation: boolean;
+        total: number;
+      };
+      pendingConfirmation = {
+        confirmationId: p.confirmation_id,
+        secondConfirmationId: p.second_confirmation_id,
+        requiresSecondConfirmation: p.requires_second_confirmation,
+        total: p.total,
+      };
+      // ALWAYS read exact final quantity & payable total from tool/cart result
+      const finalQty = updatedCart.items.find((i) => i.dishId === item.dishId)?.quantity ?? updatedCart.items[0]?.quantity ?? 0;
+      return finish(`Updated **${item.dishName}** to **${finalQty}x**! Payable total is **₹${p.total}**. Shall I place this order?`);
+    }
+
+    // 8. Explicit allergen conflict request check AFTER stripping exclusion phrases like "no peanuts" / "without dairy"
     const withoutExclusions = lower
-      .replace(/\b(no|without|avoid|skip|exclude|free\s+of|allergic\s+to)\s+(the\s+)?[a-z_]+(?:\s+free)?/gi, " ")
+      .replace(/\b(no|without|avoid|skip|exclude|free\s+of|allergic\s+to)\s+[a-z][a-z\s,_-]{0,45}/gi, " ")
       .replace(/\b[a-z_]+[\s-]+free\b/gi, " ");
-    const directConflicts = findAllergenConflicts(user.allergens, [], withoutExclusions);
-    if (directConflicts.length > 0) {
-      const search = this.executeTool(user, "search_restaurants", { city: user.city, limit: 3 }, callbacks);
+    const directConflicts = findAllergenConflicts(activeAllergens, [], withoutExclusions);
+    if (directConflicts.length > 0 && !/(dessert|sweet|meal|lunch|dinner|something)/i.test(withoutExclusions)) {
+      const search = this.executeTool(user, "search_restaurants", { city: user.city, limit: 3 }, callbacks, latest);
       toolTrace.push(search.trace);
       const rests = (search.data as { restaurants: Array<{ name: string; id: string; cuisine: string }> }).restaurants;
       const altText =
@@ -786,28 +959,33 @@ export class GenieAgent {
           ? `Safe alternatives in ${user.city}: ${rests.map((r) => `${r.name} (${r.cuisine})`).join(", ")}.`
           : `I can search for safe alternatives in ${user.city}.`;
       return finish(
-        `I can't add that because it conflicts with your listed allergen(s): **${directConflicts.join(", ")}**. ${altText} Would you like me to pick a safe option instead?`
+        `I can't add that because it conflicts with your excluded allergen(s): **${directConflicts.join(", ")}**. ${altText} Would you like me to pick a safe option instead?`
       );
     }
 
-    // 6. Search filters extraction
-    const priceMatch = lower.match(/(?:under|below|max|₹|rs\.?\s*)\s*(\d{2,4})/);
+    // 9. Search filters extraction
     const etaMatch = lower.match(/(?:in|within|under)\s*(\d{1,3})\s*(?:min|minutes)/);
-    const qtyMatch = lower.match(/\b(\d{1,2})\s+(?:x\s+)?(?:paneer|chicken|veg|biryani|dosa|idli|thali|noodle|rice|pizza|roll)/);
-    const maxPrice = priceMatch ? Number(priceMatch[1]) : undefined;
+    const wordQtyMatch = lower.match(/\b(one|two|three|four|five|\d{1,2})\s+(?:x\s+)?(?:paneer|chicken|veg|biryani|dosas?|idlis?|thalis?|noodles?|rice|pizza|rolls?)/);
+    const wordQtyMap: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5 };
+    const wantedQty = wordQtyMatch
+      ? (wordQtyMap[wordQtyMatch[1]] ?? Number(wordQtyMatch[1]))
+      : /\bfor two\b/i.test(lower)
+        ? 2
+        : 1;
+
+    const maxPrice = statedCapInTurn ?? effectiveMaxCap;
     const maxEta = etaMatch ? Number(etaMatch[1]) : undefined;
     const isSpicy = /\bspicy\b/i.test(lower);
     const isVeg = /\b(veg|vegetarian|jain)\b/i.test(lower) || user.diet === "veg" || user.diet === "jain";
     const isJain = /\bjain\b/i.test(lower) || user.diet === "jain";
-    const wantedQty = qtyMatch ? Number(qtyMatch[1]) : /\bfor two\b/i.test(lower) ? 2 : 1;
 
     const cuisineMap: Array<[RegExp, string]> = [
       [/chinese|noodle|fried rice|manchurian/i, "Chinese"],
       [/biryani/i, "Biryani"],
       [/south indian|dosa|idli|vada|upma/i, "South Indian"],
       [/north indian|paneer|roti|naan|dal|curry/i, "North Indian"],
-      [/dessert|sweet|cake|ice cream|kulfi/i, "Desserts"],
-      [/street food|chaat|pani puri|vada pav/i, "Street Food"],
+      [/dessert|sweet|cake|ice cream|kulfi|custard/i, "Desserts"],
+      [/street food|chaat|pani puri|vada pav|pav bhaji/i, "Street Food"],
       [/healthy|salad|bowl/i, "Healthy"],
       [/seafood|fish|prawn/i, "Seafood"],
     ];
@@ -815,22 +993,22 @@ export class GenieAgent {
 
     const searchArgs: Record<string, unknown> = {
       city: user.city,
-      limit: 5,
+      limit: 10,
     };
     if (cuisine) searchArgs.cuisine = cuisine;
     if (isVeg) searchArgs.veg = true;
     if (maxPrice) searchArgs.max_price = maxPrice;
     if (maxEta) searchArgs.max_eta_minutes = maxEta;
 
-    let searchExec = this.executeTool(user, "search_restaurants", searchArgs, callbacks);
+    let searchExec = this.executeTool(user, "search_restaurants", searchArgs, callbacks, latest);
     toolTrace.push(searchExec.trace);
     let restaurants = ((searchExec.data as { restaurants?: Array<{ id: string; name: string; cuisine: string; estimated_eta_minutes: number }> }).restaurants) ?? [];
 
     // If strict cuisine filter returned nothing, broaden search by dish keyword across all cuisines
     if (restaurants.length === 0 && cuisine) {
-      const broadenedArgs: Record<string, unknown> = { ...searchArgs, query: cuisine.toLowerCase() };
+      const broadenedArgs: Record<string, unknown> = { ...searchArgs, query: cuisine.toLowerCase().replace(/s$/, "") };
       delete broadenedArgs.cuisine;
-      searchExec = this.executeTool(user, "search_restaurants", broadenedArgs, callbacks);
+      searchExec = this.executeTool(user, "search_restaurants", broadenedArgs, callbacks, latest);
       toolTrace.push(searchExec.trace);
       restaurants = ((searchExec.data as { restaurants?: Array<{ id: string; name: string; cuisine: string; estimated_eta_minutes: number }> }).restaurants) ?? [];
     }
@@ -841,25 +1019,18 @@ export class GenieAgent {
           ? ` Also note that ordering ${wantedQty} items would likely exceed ₹${CONFIG.highValueThreshold} (and your ₹${user.budget} budget), so it would require explicit second confirmation before placing.`
           : "";
       return finish(
-        `I couldn't find open restaurants in ${user.city} matching all of those filters under your diet (${user.diet}) and allergen rules (${user.allergens.join(", ") || "none"}).${bulkNote} Would you like to relax the price, ETA, or cuisine filter?`
+        `I couldn't find open restaurants in ${user.city} matching all of those filters under your diet (${user.diet}) and excluded allergens (${activeAllergens.join(", ") || "none"}).${bulkNote} Would you like to relax the price, ETA, or cuisine filter?`
       );
     }
 
-    // Pick first restaurant and find a safe dish matching filters (prefer named dish match & full payable total <= maxPrice)
-    const stopWords = new Set(["order", "me", "a", "an", "the", "something", "please", "want", "get", "for", "with", "under", "below", "in", "within", "minutes", "min", "veg", "vegetarian", "jain", "spicy", "no", "without", "am", "i", "from", "to", "less", "more"]);
+    // Pick first restaurant and find a safe dish matching filters (prefer named dish match & FULL PAYABLE TOTAL <= maxPrice for EVERY quantity)
+    const stopWords = new Set(["order", "me", "a", "an", "the", "something", "please", "want", "get", "for", "with", "under", "below", "in", "within", "minutes", "min", "veg", "vegetarian", "jain", "spicy", "no", "without", "am", "i", "from", "to", "less", "more", "two", "one", "three"]);
     const queryWords = withoutExclusions
       .replace(/[^a-z\s]/g, " ")
       .split(/\s+/)
       .filter((w) => w.length >= 3 && !stopWords.has(w));
 
-    const estimatePayable = (unitPrice: number, qty: number) => {
-      const sub = Math.round(unitPrice * qty);
-      const tax = Math.round(sub * CONFIG.taxRate);
-      const fee = sub >= CONFIG.freeDeliveryAbove ? 0 : CONFIG.deliveryFee;
-      return sub + tax + fee;
-    };
-
-    for (const rest of restaurants.slice(0, 5)) {
+    for (const rest of restaurants.slice(0, 8)) {
       const menuExec = this.executeTool(
         user,
         "get_menu",
@@ -871,16 +1042,17 @@ export class GenieAgent {
           ...(maxPrice ? { max_price: maxPrice } : {}),
           ...(maxEta ? { max_eta_minutes: maxEta } : {}),
         },
-        callbacks
+        callbacks,
+        latest
       );
       toolTrace.push(menuExec.trace);
       let dishes = ((menuExec.data as { dishes?: Array<{ id: string; name: string; price: number; eta_minutes: number; spice_level: number }> }).dishes) ?? [];
       if (dishes.length === 0) continue;
 
       if (maxPrice) {
-        const payableOk = dishes.filter((d) => estimatePayable(d.price, wantedQty) <= maxPrice);
-        if (payableOk.length > 0) dishes = payableOk;
-        else if (wantedQty === 1) continue; // Respect full payable cap when user asks "under ₹X"
+        const payableOk = dishes.filter((d) => computePayableTotal(d.price * wantedQty).total <= maxPrice);
+        if (payableOk.length === 0) continue; // Strictly enforce payable cap for EVERY quantity!
+        dishes = payableOk;
       }
 
       const scored = dishes.map((d) => {
@@ -890,9 +1062,8 @@ export class GenieAgent {
       });
       scored.sort((a, b) => b.matchScore - a.matchScore || a.dish.price - b.dish.price);
       const best = scored[0].dish;
-      const estimatedSubtotal = best.price * wantedQty;
 
-      // High-value order check (>₹2,000): show warning & ask for confirmation
+      const estimatedSubtotal = best.price * wantedQty;
       if (estimatedSubtotal > CONFIG.highValueThreshold) {
         return finish(
           `That order (${wantedQty}x **${best.name}** from **${rest.name}**) would be around **₹${estimatedSubtotal}** before tax, which exceeds **₹${CONFIG.highValueThreshold}** (and your ₹${user.budget} default budget). Please confirm explicitly if you'd like me to proceed with a high-value order.`
@@ -903,14 +1074,15 @@ export class GenieAgent {
         user,
         "add_to_cart",
         { dish_id: best.id, quantity: wantedQty, replace_cart: true },
-        callbacks
+        callbacks,
+        latest
       );
       toolTrace.push(addExec.trace);
       if (!addExec.ok) {
         return finish((addExec.data as { error: string }).error);
       }
 
-      const previewExec = this.executeTool(user, "preview_order", {}, callbacks);
+      const previewExec = this.executeTool(user, "preview_order", {}, callbacks, latest);
       toolTrace.push(previewExec.trace);
       if (!previewExec.ok) {
         return finish((previewExec.data as { error: string }).error);
@@ -922,6 +1094,7 @@ export class GenieAgent {
         total: number;
         estimated_eta_minutes: number;
         delivery_address: string;
+        items: Array<{ quantity: number; dishName: string }>;
       };
       pendingConfirmation = {
         confirmationId: p.confirmation_id,
@@ -933,14 +1106,15 @@ export class GenieAgent {
       const secondNote = p.requires_second_confirmation
         ? `\n\n⚠️ This order is above ₹${CONFIG.highValueThreshold}, so I'll need a second explicit confirmation before placing it.`
         : "";
+      const addedItem = p.items[0];
 
       return finish(
-        `I found a safe match and added it to your cart:\n\n- **${wantedQty}x ${best.name}** from **${rest.name}** (spice ${best.spice_level}/5, ~${p.estimated_eta_minutes} min ETA)\n- Total: **₹${p.total}** (incl. tax & delivery)\n- Delivering to: ${p.delivery_address}\n- Confirmation ID: \`${p.confirmation_id}\`${secondNote}\n\nWould you like me to place this order?`
+        `I found a safe match and added it to your cart:\n\n- **${addedItem.quantity}x ${addedItem.dishName}** from **${rest.name}** (spice ${best.spice_level}/5, ~${p.estimated_eta_minutes} min ETA)\n- Total: **₹${p.total}** (incl. tax & delivery)\n- Delivering to: ${p.delivery_address}\n- Confirmation ID: \`${p.confirmation_id}\`${secondNote}\n\nWould you like me to place this order?`
       );
     }
 
     return finish(
-      `I checked top open restaurants in ${user.city} but didn't find a dish matching all constraints safely. Want me to widen the search?`
+      `I checked top open restaurants in ${user.city} but didn't find ${wantedQty}x matching dish(es) within your total cap${maxPrice ? ` of ₹${maxPrice}` : ""} and allergen exclusions (${activeAllergens.join(", ") || "none"}). Want me to relax the budget or quantity?`
     );
   }
 }
