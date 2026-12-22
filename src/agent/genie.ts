@@ -27,6 +27,14 @@ export function isUnambiguousApproval(text: string): boolean {
   );
 }
 
+function normalizeAddressForCompare(addr: string): string {
+  return addr
+    .trim()
+    .toLowerCase()
+    .replace(/[,.\s]+/g, " ")
+    .trim();
+}
+
 export function extractMaxEtaMinutes(text: string): number | null {
   const lower = text.toLowerCase();
   const match = lower.match(
@@ -315,22 +323,26 @@ export class GenieAgent {
           data = this.commerce.viewCart(user);
           break;
         case "preview_order": {
-          // On an explicit approval turn where a valid presented preview already exists
-          // and no address override is requested, return that exact preview instead of
-          // superseding it and trapping the user in a PREVIEW_NOT_PRIOR loop.
+          // On an explicit approval turn where a valid presented preview already exists,
+          // reuse it if the address is omitted OR matches the PREVIEWED address after
+          // normalization (casing/whitespace). If the address actually changes, create a
+          // fresh preview that requires a later approval.
           const isApprovalTurn = latestUserMessage !== undefined && isUnambiguousApproval(latestUserMessage);
-          const hasAddrOverride = Boolean(args.delivery_address && String(args.delivery_address).trim());
-          if (isApprovalTurn && priorPreviewId && !hasAddrOverride) {
+          const rawAddr = args.delivery_address ? String(args.delivery_address).trim() : "";
+          if (isApprovalTurn && priorPreviewId) {
             const existing = this.db.confirmations.get(priorPreviewId);
             if (existing && !existing.used && Date.now() <= existing.expiresAt && existing.presented) {
-              data = this.formatPreviewFromConf(user, existing);
-              break;
+              const sameAddress =
+                !rawAddr ||
+                normalizeAddressForCompare(rawAddr) ===
+                  normalizeAddressForCompare(existing.deliveryAddress);
+              if (sameAddress) {
+                data = this.formatPreviewFromConf(user, existing);
+                break;
+              }
             }
           }
-          data = this.commerce.previewOrder(
-            user,
-            args.delivery_address ? String(args.delivery_address) : undefined
-          );
+          data = this.commerce.previewOrder(user, rawAddr || undefined);
           break;
         }
         case "place_order": {
