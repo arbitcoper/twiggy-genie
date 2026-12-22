@@ -385,6 +385,9 @@ export class GenieAgent {
             total: preview.total,
           };
         }
+        if (call.name === "place_order" && exec.ok) {
+          pendingConfirmation = null;
+        }
         responseParts.push({
           functionResponse: {
             name: call.name,
@@ -504,6 +507,9 @@ export class GenieAgent {
             requiresSecondConfirmation: preview.requires_second_confirmation,
             total: preview.total,
           };
+        }
+        if (call.function.name === "place_order" && exec.ok) {
+          pendingConfirmation = null;
         }
         messages.push({
           role: "tool",

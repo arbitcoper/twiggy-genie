@@ -26,6 +26,19 @@ const QUICK_PROMPTS = [
   "a dessert under 150",
 ];
 
+function renderInlineMarkdown(text: string) {
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return tokens.map((tok, i) => {
+    if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
+      return <strong key={i}>{tok.slice(2, -2)}</strong>;
+    }
+    if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
+      return <code key={i}>{tok.slice(1, -1)}</code>;
+    }
+    return tok;
+  });
+}
+
 function ToolTraceItem({ entry }: { entry: ToolTraceEntry }) {
   const [open, setOpen] = useState(false);
   return (
@@ -204,6 +217,7 @@ export default function App() {
         );
       },
       onDone: (payload) => {
+        const orderPlacedInTurn = payload.toolTrace.some((t) => t.tool === "place_order" && t.ok);
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantId
@@ -211,12 +225,18 @@ export default function App() {
                   ...m,
                   content: payload.reply,
                   toolTrace: payload.toolTrace,
-                  pendingConfirmation: payload.pendingConfirmation ?? null,
+                  pendingConfirmation: orderPlacedInTurn ? null : (payload.pendingConfirmation ?? null),
                 }
-              : m
+              : orderPlacedInTurn
+                ? { ...m, pendingConfirmation: null }
+                : m
           )
         );
         setCart(payload.cart);
+        if (orderPlacedInTurn) {
+          void api.listOrders().then((r) => setOrders(r.orders));
+          setSideTab("orders");
+        }
         setSending(false);
       },
       onError: (errMsg) => {
@@ -239,7 +259,7 @@ export default function App() {
         conf.requiresSecondConfirmation ? conf.secondConfirmationId : undefined
       );
       setMessages((prev) => [
-        ...prev,
+        ...prev.map((m) => ({ ...m, pendingConfirmation: null })),
         {
           id: `sys_${Date.now()}`,
           role: "assistant",
@@ -458,7 +478,9 @@ export default function App() {
 
             {messages.map((m) => (
               <div key={m.id} className={`msg-row ${m.role}`}>
-                <div className="bubble">{m.content || (sending ? "Thinking…" : "")}</div>
+                <div className="bubble">
+                  {m.content ? renderInlineMarkdown(m.content) : sending ? "Thinking…" : ""}
+                </div>
 
                 {m.toolTrace && m.toolTrace.length > 0 && (
                   <div className="trace-list">
