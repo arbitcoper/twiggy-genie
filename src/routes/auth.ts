@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
-import { getCityInfo } from "../config.js";
+import { getCityInfo, isSupportedCity, resolveAddressCoordinates, SUPPORTED_CITIES } from "../config.js";
 import type { DataStore } from "../db/store.js";
 import { normalizeAllergens } from "../lib/allergens.js";
 import {
@@ -94,7 +94,16 @@ export function createAuthRouter(db: DataStore): Router {
       return;
     }
 
+    if (!isSupportedCity(parsed.data.city)) {
+      res.status(400).json({
+        error: `Unsupported city "${parsed.data.city}". Supported cities: ${SUPPORTED_CITIES.join(", ")}.`,
+      });
+      return;
+    }
+
     const cityInfo = getCityInfo(parsed.data.city);
+    const resolvedAddr = parsed.data.address?.trim() || cityInfo.defaultAddress;
+    const coords = resolveAddressCoordinates(cityInfo.name, resolvedAddr);
     const user: UserProfile = {
       id: `usr_${crypto.randomBytes(8).toString("hex")}`,
       email,
@@ -103,9 +112,9 @@ export function createAuthRouter(db: DataStore): Router {
       diet,
       allergens: normalizeAllergens(parsed.data.allergens),
       city: cityInfo.name,
-      address: parsed.data.address?.trim() || cityInfo.defaultAddress,
-      lat: cityInfo.lat,
-      lng: cityInfo.lng,
+      address: resolvedAddr,
+      lat: coords.lat,
+      lng: coords.lng,
       budget: parsed.data.budget,
       pastOrderDishIds: [],
       createdAt: new Date().toISOString(),
@@ -158,6 +167,12 @@ export function createAuthRouter(db: DataStore): Router {
       user.allergens = normalizeAllergens(parsed.data.allergens);
     }
     if (parsed.data.city) {
+      if (!isSupportedCity(parsed.data.city)) {
+        res.status(400).json({
+          error: `Unsupported city "${parsed.data.city}". Supported cities: ${SUPPORTED_CITIES.join(", ")}.`,
+        });
+        return;
+      }
       const cityInfo = getCityInfo(parsed.data.city);
       user.city = cityInfo.name;
       user.lat = cityInfo.lat;
@@ -166,9 +181,27 @@ export function createAuthRouter(db: DataStore): Router {
     }
     if (parsed.data.address) {
       user.address = parsed.data.address.trim();
+      const coords = resolveAddressCoordinates(user.city, user.address);
+      user.lat = coords.lat;
+      user.lng = coords.lng;
     }
     if (parsed.data.budget !== undefined) {
       user.budget = parsed.data.budget;
+    }
+
+    // Invalidate existing pending confirmations when diet, allergens, budget, city, or address changes
+    if (
+      parsed.data.diet !== undefined ||
+      parsed.data.allergens !== undefined ||
+      parsed.data.budget !== undefined ||
+      parsed.data.city !== undefined ||
+      parsed.data.address !== undefined
+    ) {
+      for (const conf of db.confirmations.values()) {
+        if (conf.userId === user.id && !conf.used) {
+          conf.used = true;
+        }
+      }
     }
 
     db.persist();

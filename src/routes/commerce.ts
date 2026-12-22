@@ -86,7 +86,12 @@ export function createCommerceRouter(
   router.patch("/cart/items/:dishId", auth, (req: AuthenticatedRequest, res) => {
     try {
       res.json(
-        commerce.updateCartItemQuantity(req.user!, String(req.params.dishId), Number(req.body?.quantity ?? 0))
+        commerce.updateCartItemQuantity(
+          req.user!,
+          String(req.params.dishId),
+          Number(req.body?.quantity ?? 0),
+          { allow_over_budget: Boolean(req.body?.allow_over_budget) }
+        )
       );
     } catch (err) {
       handleError(err, res);

@@ -82,12 +82,13 @@ export class CommerceService {
     return cart;
   }
 
-  private cartFingerprint(cart: Cart): string {
-    const key = cart.items
+  private cartFingerprint(cart: Cart, user: UserProfile): string {
+    const itemsKey = cart.items
       .map((i) => `${i.dishId}:${i.quantity}:${i.unitPrice}`)
       .sort()
       .join("|");
-    return crypto.createHash("sha256").update(key).digest("hex").slice(0, 16);
+    const profileKey = `${user.diet}|${[...user.allergens].sort().join(",")}|${user.budget}|${user.address}`;
+    return crypto.createHash("sha256").update(`${itemsKey}::${profileKey}`).digest("hex").slice(0, 16);
   }
 
   private formatRestaurantForUser(rest: Restaurant, user: UserProfile) {
@@ -317,23 +318,19 @@ export class CommerceService {
     }
 
     const cart = this.db.getOrCreateCart(user.id);
-    if (cart.restaurantId && cart.restaurantId !== rest.id) {
-      if (input.replace_cart) {
-        cart.items = [];
-        cart.restaurantId = null;
-        cart.restaurantName = null;
-      } else {
-        throw new CommerceError(
-          `Your cart already has items from ${cart.restaurantName} (${cart.restaurantId}). Clear/replace the cart to order from ${rest.name}.`,
-          409,
-          "DIFFERENT_RESTAURANT"
-        );
-      }
+    const switchingRestaurant = Boolean(cart.restaurantId && cart.restaurantId !== rest.id);
+    if (switchingRestaurant && !input.replace_cart) {
+      throw new CommerceError(
+        `Your cart already has items from ${cart.restaurantName} (${cart.restaurantId}). Clear/replace the cart to order from ${rest.name}.`,
+        409,
+        "DIFFERENT_RESTAURANT"
+      );
     }
 
-    const existing = cart.items.find((i) => i.dishId === dish.id);
-    const projectedSubtotal =
-      cart.items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0) + dish.price * qty;
+    // Validate budget BEFORE mutating/clearing the existing cart on replacement
+    const projectedSubtotal = switchingRestaurant
+      ? dish.price * qty
+      : cart.items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0) + dish.price * qty;
 
     const budgetCheck = checkCartBudget(user, projectedSubtotal, {
       allowOverBudget: input.allow_over_budget,
@@ -341,6 +338,14 @@ export class CommerceService {
     if (!budgetCheck.ok) {
       throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
     }
+
+    if (switchingRestaurant && input.replace_cart) {
+      cart.items = [];
+      cart.restaurantId = null;
+      cart.restaurantName = null;
+    }
+
+    const existing = cart.items.find((i) => i.dishId === dish.id);
 
     const eta = estimateDeliveryEtaMinutes(dish.prep_minutes, rest.lat, rest.lng, user.lat, user.lng);
     if (existing) {
@@ -375,7 +380,12 @@ export class CommerceService {
     };
   }
 
-  public updateCartItemQuantity(user: UserProfile, dishId: string, quantity: number) {
+  public updateCartItemQuantity(
+    user: UserProfile,
+    dishId: string,
+    quantity: number,
+    options?: { allow_over_budget?: boolean }
+  ) {
     const cart = this.db.getOrCreateCart(user.id);
     const normalizedId = dishId.trim().toUpperCase();
     const idx = cart.items.findIndex((i) => i.dishId === normalizedId);
@@ -385,7 +395,20 @@ export class CommerceService {
     if (quantity <= 0) {
       cart.items.splice(idx, 1);
     } else {
-      cart.items[idx].quantity = Math.min(50, Math.floor(quantity));
+      const nextQty = Math.min(50, Math.floor(quantity));
+      if (nextQty > cart.items[idx].quantity) {
+        const projectedSubtotal = cart.items.reduce(
+          (sum, item, i) => sum + item.unitPrice * (i === idx ? nextQty : item.quantity),
+          0
+        );
+        const budgetCheck = checkCartBudget(user, projectedSubtotal, {
+          allowOverBudget: options?.allow_over_budget,
+        });
+        if (!budgetCheck.ok) {
+          throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
+        }
+      }
+      cart.items[idx].quantity = nextQty;
     }
     const updated = this.computeCartTotals(cart, user);
     this.db.persist();
@@ -442,10 +465,17 @@ export class CommerceService {
       ? `cfm2_${crypto.randomBytes(6).toString("hex")}`
       : undefined;
 
+    // Supersede any older unused confirmations for this user so only one preview is active
+    for (const existing of this.db.confirmations.values()) {
+      if (existing.userId === user.id && !existing.used) {
+        existing.used = true;
+      }
+    }
+
     const record: OrderConfirmation = {
       confirmationId,
       userId: user.id,
-      cartFingerprint: this.cartFingerprint(cart),
+      cartFingerprint: this.cartFingerprint(cart, user),
       total: cart.total,
       requiresSecondConfirmation: secondConfirmRequired,
       secondConfirmationId,
@@ -515,12 +545,22 @@ export class CommerceService {
       throw new CommerceError("Your cart is empty.", 400, "EMPTY_CART");
     }
 
-    if (this.cartFingerprint(cart) !== conf.cartFingerprint) {
+    if (this.cartFingerprint(cart, user) !== conf.cartFingerprint) {
       throw new CommerceError(
-        "Cart changed since preview_order was called. Call preview_order again to re-confirm.",
+        "Cart or profile changed since preview_order was called. Call preview_order again to re-confirm.",
         409,
         "CART_CHANGED"
       );
+    }
+
+    // Re-validate every item in cart against current user diet & allergens at placement time
+    for (const item of cart.items) {
+      const dish = this.db.dishes.get(item.dishId);
+      if (!dish) continue;
+      const guard = checkDishForUser(user, dish);
+      if (!guard.ok) {
+        throw new CommerceError(guard.message!, 400, guard.code, guard.details);
+      }
     }
 
     if (conf.requiresSecondConfirmation) {

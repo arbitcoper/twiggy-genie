@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { Router } from "express";
 import { z } from "zod";
-import { getCityInfo } from "../config.js";
+import { getCityInfo, isSupportedCity, SUPPORTED_CITIES } from "../config.js";
 import type { DataStore } from "../db/store.js";
 import { normalizeAllergens } from "../lib/allergens.js";
 import { createAccessToken } from "../lib/auth.js";
@@ -35,6 +35,13 @@ export function createEvalRouter(db: DataStore): Router {
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : "Invalid diet value.",
+      });
+      return;
+    }
+
+    if (!isSupportedCity(parsed.data.city)) {
+      res.status(400).json({
+        error: `Unsupported city "${parsed.data.city}". Supported cities: ${SUPPORTED_CITIES.join(", ")}.`,
       });
       return;
     }
