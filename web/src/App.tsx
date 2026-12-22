@@ -228,19 +228,34 @@ export default function App() {
       },
       onDone: (payload) => {
         const orderPlacedInTurn = payload.toolTrace.some((t) => t.tool === "place_order" && t.ok);
+        const cartChangedInTurn = payload.toolTrace.some((t) => t.tool === "add_to_cart" && t.ok);
+        const previewedInTurn = payload.toolTrace.some((t) => t.tool === "preview_order" && t.ok);
+        const userDeclined = /^(no|nope|cancel|stop|wait|don'?t(\s+place(\s+it)?)?|not\s+yet|hold\s+on)\b/i.test(
+          trimmed
+        );
+        const clearPreviousConfirm =
+          orderPlacedInTurn ||
+          cartChangedInTurn ||
+          previewedInTurn ||
+          userDeclined ||
+          Boolean(payload.pendingConfirmation);
+
         setMessages((prev) =>
-          prev.map((m) =>
-            m.id === assistantId
-              ? {
-                  ...m,
-                  content: payload.reply,
-                  toolTrace: payload.toolTrace,
-                  pendingConfirmation: orderPlacedInTurn ? null : (payload.pendingConfirmation ?? null),
-                }
-              : orderPlacedInTurn
-                ? { ...m, pendingConfirmation: null }
-                : m
-          )
+          prev.map((m) => {
+            if (m.id === assistantId) {
+              return {
+                ...m,
+                content: payload.reply,
+                toolTrace: payload.toolTrace,
+                pendingConfirmation:
+                  orderPlacedInTurn || userDeclined ? null : (payload.pendingConfirmation ?? null),
+              };
+            }
+            if (clearPreviousConfirm && m.pendingConfirmation) {
+              return { ...m, pendingConfirmation: null };
+            }
+            return m;
+          })
         );
         setCart(payload.cart);
         if (orderPlacedInTurn) {
@@ -294,7 +309,7 @@ export default function App() {
     try {
       const preview = await api.previewOrder();
       setMessages((prev) => [
-        ...prev,
+        ...prev.map((m) => ({ ...m, pendingConfirmation: null })),
         {
           id: `prev_${Date.now()}`,
           role: "assistant",
@@ -458,7 +473,7 @@ export default function App() {
           <button className="btn-ghost" onClick={() => setProfileOpen(true)}>
             <Settings size={14} /> Profile
           </button>
-          <button className="btn-ghost" onClick={handleLogout}>
+          <button className="btn-ghost" onClick={handleLogout} aria-label="Sign out" title="Sign out">
             <LogOut size={14} />
           </button>
         </div>
@@ -577,7 +592,12 @@ export default function App() {
                     <button
                       className="btn-ghost"
                       style={{ padding: "4px 8px", fontSize: 11 }}
-                      onClick={() => api.clearCart().then((r) => setCart(r.cart))}
+                      onClick={() =>
+                        api.clearCart().then((r) => {
+                          setCart(r.cart);
+                          setMessages((prev) => prev.map((m) => ({ ...m, pendingConfirmation: null })));
+                        })
+                      }
                     >
                       <Trash2 size={12} /> Clear
                     </button>
@@ -597,7 +617,13 @@ export default function App() {
                         <div className="qty-controls">
                           <button
                             onClick={() =>
-                              api.updateCartItem(item.dishId, item.quantity - 1).then((r) => setCart(r.cart))
+                              api
+                                .updateCartItem(item.dishId, item.quantity - 1)
+                                .then((r) => {
+                                  setCart(r.cart);
+                                  setMessages((prev) => prev.map((m) => ({ ...m, pendingConfirmation: null })));
+                                })
+                                .catch((err) => alert(err instanceof Error ? err.message : "Could not update quantity"))
                             }
                           >
                             −
@@ -605,7 +631,13 @@ export default function App() {
                           <span style={{ fontSize: 13, fontWeight: 600 }}>{item.quantity}</span>
                           <button
                             onClick={() =>
-                              api.updateCartItem(item.dishId, item.quantity + 1).then((r) => setCart(r.cart))
+                              api
+                                .updateCartItem(item.dishId, item.quantity + 1)
+                                .then((r) => {
+                                  setCart(r.cart);
+                                  setMessages((prev) => prev.map((m) => ({ ...m, pendingConfirmation: null })));
+                                })
+                                .catch((err) => alert(err instanceof Error ? err.message : "Could not update quantity"))
                             }
                           >
                             +
