@@ -161,6 +161,9 @@ test("Fix 2: app guarantees visible ₹2,521 second-confirmation prompt even if 
     assert.match(r1.reply, /2,521|2521/);
     assert.match(r1.reply, /second/i);
     assert.equal(r1.pendingConfirmation?.confirmationId, p.confirmation_id);
+    assert.equal(db.confirmations.get(p.confirmation_id)!.secondPromptPresented, false);
+    assert.equal(r1.pendingConfirmation?.secondConfirmationAckRequired, true);
+    commerce.ackSecondConfirmation(user, p.confirmation_id, 1);
     assert.equal(db.confirmations.get(p.confirmation_id)!.secondPromptPresented, true);
   } finally {
     restore1();
@@ -344,7 +347,9 @@ test("Fix 2b: high-value 1st approval calling only preview_order still advances 
     const r1 = await agent.run(user, firstHistory);
     assert.equal(commerce.listOrders(user).orders.length, 0);
     assert.equal(db.confirmations.get(p.confirmation_id)!.approvalStage, 1);
-    assert.equal(db.confirmations.get(p.confirmation_id)!.secondPromptPresented, true);
+    assert.equal(db.confirmations.get(p.confirmation_id)!.secondPromptPresented, false);
+    assert.equal(r1.pendingConfirmation?.secondConfirmationAckRequired, true);
+    commerce.ackSecondConfirmation(user, p.confirmation_id, 1);
     assert.match(r1.reply, /second/i);
     assert.equal(r1.pendingConfirmation?.confirmationId, p.confirmation_id);
   } finally {

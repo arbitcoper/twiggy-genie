@@ -290,6 +290,9 @@ test("Final 4: ₹2,521 double place_order call in first affirmative turn and re
     rReplay();
   }
 
+  // Acknowledge the second-confirmation prompt as the client would after rendering it
+  commerce.ackSecondConfirmation(user, preview.confirmationId, 1);
+
   // Separate second approval turn places EXACTLY 1 order
   const rSecond = mockGemini([
     [

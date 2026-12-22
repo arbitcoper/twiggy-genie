@@ -193,6 +193,9 @@ test("Blocker 2: ₹2000 needs 1 approval; ₹2001/₹2521 needs 2 separate appr
     restore1();
   }
 
+  // Client acknowledges rendering the second-confirmation prompt
+  commerce.ackSecondConfirmation(user, preview.confirmation_id, 1);
+
   // Second separate affirmative places exactly 1 order
   const restore2 = mockGeminiSequence([
     [

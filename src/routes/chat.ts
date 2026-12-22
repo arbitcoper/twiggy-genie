@@ -51,7 +51,7 @@ export function createChatRouter(
     res.flushHeaders?.();
 
     let clientDisconnected = false;
-    req.on("close", () => {
+    res.on("close", () => {
       if (!res.writableEnded) clientDisconnected = true;
     });
 
