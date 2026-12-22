@@ -1,0 +1,768 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  LogOut,
+  Package,
+  Send,
+  Settings,
+  ShoppingBag,
+  Sparkles,
+  Trash2,
+  Utensils,
+} from "lucide-react";
+import { api, getToken, setToken, streamChat } from "./api";
+import type { Cart, ChatMsg, Order, PendingConfirmation, ToolTraceEntry, UserProfile } from "./types";
+
+const ORDER_STAGES = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
+
+const QUICK_PROMPTS = [
+  "order something spicy under 300 that arrives in 30 minutes, no peanuts",
+  "get me a light jain lunch",
+  "something nice",
+  "make it two",
+  "a dessert under 150",
+];
+
+function ToolTraceItem({ entry }: { entry: ToolTraceEntry }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="trace-item">
+      <div className="trace-head" onClick={() => setOpen((o) => !o)}>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          <span className="trace-name">{entry.tool}</span>
+        </span>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <span style={{ color: "var(--text-muted)", fontWeight: 400 }}>{entry.durationMs}ms</span>
+          <span className={`trace-badge ${entry.ok ? "ok" : "err"}`}>{entry.ok ? "OK" : "BLOCKED"}</span>
+        </span>
+      </div>
+      <div className="trace-summary">{entry.resultSummary}</div>
+      {open && <pre className="trace-args">{JSON.stringify(entry.args, null, 2)}</pre>}
+    </div>
+  );
+}
+
+export default function App() {
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authMode, setAuthMode] = useState<"login" | "signup">("login");
+  const [authError, setAuthError] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [name, setName] = useState("");
+  const [diet, setDiet] = useState("veg");
+  const [allergens, setAllergens] = useState("peanut");
+  const [city, setCity] = useState("Bengaluru");
+  const [address, setAddress] = useState("");
+  const [budget, setBudget] = useState("500");
+
+  const [messages, setMessages] = useState<ChatMsg[]>([]);
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const [cart, setCart] = useState<Cart | null>(null);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [sideTab, setSideTab] = useState<"cart" | "orders">("cart");
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [secondConfirmedIds, setSecondConfirmedIds] = useState<Record<string, boolean>>({});
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const token = getToken();
+    if (!token) {
+      setAuthLoading(false);
+      return;
+    }
+    api
+      .me()
+      .then((res) => {
+        setUser(res.user);
+        return Promise.all([api.getCart(), api.listOrders()]);
+      })
+      .then(([cartRes, ordRes]) => {
+        setCart(cartRes.cart);
+        setOrders(ordRes.orders);
+      })
+      .catch(() => {
+        setToken(null);
+        setUser(null);
+      })
+      .finally(() => setAuthLoading(false));
+  }, []);
+
+  // G3: live SSE order status stream
+  useEffect(() => {
+    if (!user) return;
+    const token = getToken();
+    if (!token) return;
+    const es = new EventSource(`/api/orders/stream/live?token=${encodeURIComponent(token)}`);
+    es.addEventListener("order", (evt) => {
+      try {
+        const updated = JSON.parse((evt as MessageEvent).data) as Order;
+        setOrders((prev) => {
+          const exists = prev.some((o) => o.orderId === updated.orderId);
+          return exists
+            ? prev.map((o) => (o.orderId === updated.orderId ? updated : o))
+            : [updated, ...prev];
+        });
+      } catch {
+        // ignore
+      }
+    });
+    return () => es.close();
+  }, [user]);
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
+  }, [messages, sending]);
+
+  async function refreshSideData() {
+    const [cartRes, ordRes] = await Promise.all([api.getCart(), api.listOrders()]);
+    setCart(cartRes.cart);
+    setOrders(ordRes.orders);
+  }
+
+  async function handleAuthSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError("");
+    try {
+      const res =
+        authMode === "login"
+          ? await api.login(email, password)
+          : await api.signup({
+              email,
+              password,
+              name,
+              diet,
+              allergens: allergens
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean),
+              city,
+              address,
+              budget: Number(budget) || 500,
+            });
+      setToken(res.token);
+      setUser(res.user);
+      await refreshSideData();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Authentication failed");
+    }
+  }
+
+  async function handleDemoLogin(demoEmail: string) {
+    setAuthError("");
+    try {
+      const res = await api.login(demoEmail, "Password123!");
+      setToken(res.token);
+      setUser(res.user);
+      await refreshSideData();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Demo login failed");
+    }
+  }
+
+  function handleLogout() {
+    setToken(null);
+    setUser(null);
+    setMessages([]);
+    setCart(null);
+    setOrders([]);
+  }
+
+  async function sendMessage(text: string) {
+    const trimmed = text.trim();
+    if (!trimmed || sending) return;
+    setInput("");
+    setSending(true);
+
+    const userMsg: ChatMsg = { id: `u_${Date.now()}`, role: "user", content: trimmed };
+    const assistantId = `a_${Date.now()}`;
+    const assistantMsg: ChatMsg = {
+      id: assistantId,
+      role: "assistant",
+      content: "",
+      toolTrace: [],
+    };
+    const nextHistory = [...messages, userMsg];
+    setMessages([...nextHistory, assistantMsg]);
+
+    await streamChat(nextHistory, {
+      onTool: (trace) => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantId ? { ...m, toolTrace: [...(m.toolTrace ?? []), trace] } : m
+          )
+        );
+      },
+      onToken: (chunk) => {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + chunk } : m))
+        );
+      },
+      onDone: (payload) => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantId
+              ? {
+                  ...m,
+                  content: payload.reply,
+                  toolTrace: payload.toolTrace,
+                  pendingConfirmation: payload.pendingConfirmation ?? null,
+                }
+              : m
+          )
+        );
+        setCart(payload.cart);
+        setSending(false);
+      },
+      onError: (errMsg) => {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantId ? { ...m, content: `Error: ${errMsg}` } : m))
+        );
+        setSending(false);
+      },
+    });
+  }
+
+  async function handleConfirmOrder(conf: PendingConfirmation) {
+    if (conf.requiresSecondConfirmation && !secondConfirmedIds[conf.confirmationId]) {
+      setSecondConfirmedIds((prev) => ({ ...prev, [conf.confirmationId]: true }));
+      return;
+    }
+    try {
+      const res = await api.placeOrder(
+        conf.confirmationId,
+        conf.requiresSecondConfirmation ? conf.secondConfirmationId : undefined
+      );
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `sys_${Date.now()}`,
+          role: "assistant",
+          content: `✅ ${res.message} Track live updates in the Orders panel.`,
+        },
+      ]);
+      await refreshSideData();
+      setSideTab("orders");
+    } catch (err) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `err_${Date.now()}`,
+          role: "assistant",
+          content: `Could not place order: ${err instanceof Error ? err.message : String(err)}`,
+        },
+      ]);
+    }
+  }
+
+  async function handleCheckoutFromCart() {
+    try {
+      const preview = await api.previewOrder();
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `prev_${Date.now()}`,
+          role: "assistant",
+          content: `Here is your order preview for ₹${preview.total} (ETA ~${preview.estimated_eta_minutes} min) delivering to ${preview.delivery_address}. Confirm below to place the order.`,
+          pendingConfirmation: {
+            confirmationId: preview.confirmation_id,
+            secondConfirmationId: preview.second_confirmation_id,
+            requiresSecondConfirmation: preview.requires_second_confirmation,
+            total: preview.total,
+          },
+        },
+      ]);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Could not preview order");
+    }
+  }
+
+  if (authLoading) {
+    return (
+      <div className="auth-wrap">
+        <div className="auth-card">Loading Twiggy Genie…</div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="auth-wrap">
+        <div className="auth-card">
+          <div className="brand">
+            <span className="brand-badge">
+              <Utensils size={20} />
+            </span>
+            Twiggy Genie
+          </div>
+          <p className="auth-sub">AI-powered food ordering with strict diet, allergen & budget guardrails.</p>
+
+          <div className="tabs">
+            <button
+              className={`tab-btn ${authMode === "login" ? "active" : ""}`}
+              onClick={() => setAuthMode("login")}
+            >
+              Sign in
+            </button>
+            <button
+              className={`tab-btn ${authMode === "signup" ? "active" : ""}`}
+              onClick={() => setAuthMode("signup")}
+            >
+              Create account
+            </button>
+          </div>
+
+          {authError && <div className="alert-err">{authError}</div>}
+
+          <form onSubmit={handleAuthSubmit}>
+            {authMode === "signup" && (
+              <div className="field">
+                <label>Full name</label>
+                <input required value={name} onChange={(e) => setName(e.target.value)} placeholder="Your name" />
+              </div>
+            )}
+            <div className="field">
+              <label>Email</label>
+              <input
+                required
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
+              />
+            </div>
+            <div className="field">
+              <label>Password</label>
+              <input
+                required
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+              />
+            </div>
+
+            {authMode === "signup" && (
+              <>
+                <div className="field-row">
+                  <div className="field">
+                    <label>Diet</label>
+                    <select value={diet} onChange={(e) => setDiet(e.target.value)}>
+                      <option value="veg">Veg</option>
+                      <option value="jain">Jain</option>
+                      <option value="eggetarian">Eggetarian</option>
+                      <option value="nonveg">Non-veg</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>City</label>
+                    <select value={city} onChange={(e) => setCity(e.target.value)}>
+                      <option>Bengaluru</option>
+                      <option>Mumbai</option>
+                      <option>Delhi</option>
+                      <option>Hyderabad</option>
+                      <option>Chennai</option>
+                      <option>Pune</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="field-row">
+                  <div className="field">
+                    <label>Allergens (comma-sep)</label>
+                    <input value={allergens} onChange={(e) => setAllergens(e.target.value)} placeholder="peanut, dairy" />
+                  </div>
+                  <div className="field">
+                    <label>Budget (₹)</label>
+                    <input type="number" value={budget} onChange={(e) => setBudget(e.target.value)} />
+                  </div>
+                </div>
+                <div className="field">
+                  <label>Delivery address</label>
+                  <input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Optional street address" />
+                </div>
+              </>
+            )}
+
+            <button className="btn-primary" type="submit">
+              {authMode === "login" ? "Sign in" : "Create account"}
+            </button>
+          </form>
+
+          <div className="demo-box">
+            <p>Quick demo accounts (password: <code>Password123!</code>)</p>
+            <div className="demo-btns">
+              <button className="btn-ghost" onClick={() => handleDemoLogin("demo.veg@twiggy.app")}>
+                Veg · Bengaluru
+              </button>
+              <button className="btn-ghost" onClick={() => handleDemoLogin("demo.jain@twiggy.app")}>
+                Jain · Mumbai
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-badge">
+            <Utensils size={18} />
+          </span>
+          Twiggy Genie
+        </div>
+        <div className="topbar-meta">
+          <span className="pill">{user.city}</span>
+          <span className="pill diet">{user.diet.toUpperCase()}</span>
+          {user.allergens.length > 0 && (
+            <span className="pill allergen">No {user.allergens.join(", ")}</span>
+          )}
+          <span className="pill">Budget ₹{user.budget}</span>
+          <button className="btn-ghost" onClick={() => setProfileOpen(true)}>
+            <Settings size={14} /> Profile
+          </button>
+          <button className="btn-ghost" onClick={handleLogout}>
+            <LogOut size={14} />
+          </button>
+        </div>
+      </header>
+
+      <div className="workspace">
+        <main className="chat-pane">
+          <div className="chat-scroll" ref={scrollRef}>
+            {messages.length === 0 && (
+              <div className="welcome-box">
+                <h2 style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <Sparkles size={18} color="#ea580c" /> Hi {user.name.split(" ")[0]}, what are you craving?
+                </h2>
+                <p>
+                  Genie searches live restaurants, enforces your diet and allergen profile in code, previews every
+                  order, and streams its MCP tool calls below each reply.
+                </p>
+                <div className="chips">
+                  {QUICK_PROMPTS.map((q) => (
+                    <button key={q} className="chip" onClick={() => sendMessage(q)}>
+                      {q}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {messages.map((m) => (
+              <div key={m.id} className={`msg-row ${m.role}`}>
+                <div className="bubble">{m.content || (sending ? "Thinking…" : "")}</div>
+
+                {m.toolTrace && m.toolTrace.length > 0 && (
+                  <div className="trace-list">
+                    {m.toolTrace.map((t, i) => (
+                      <ToolTraceItem key={`${m.id}_t_${i}`} entry={t} />
+                    ))}
+                  </div>
+                )}
+
+                {m.pendingConfirmation && (
+                  <div className="confirm-card">
+                    <strong>
+                      {m.pendingConfirmation.requiresSecondConfirmation
+                        ? `High-value order confirmation (₹${m.pendingConfirmation.total})`
+                        : `Ready to place order (₹${m.pendingConfirmation.total})`}
+                    </strong>
+                    <span>
+                      Confirmation ID: <code>{m.pendingConfirmation.confirmationId}</code>
+                    </span>
+                    <div className="confirm-actions">
+                      <button
+                        className="btn-primary"
+                        style={{ width: "auto" }}
+                        onClick={() => handleConfirmOrder(m.pendingConfirmation!)}
+                      >
+                        <CheckCircle2 size={15} />
+                        {m.pendingConfirmation.requiresSecondConfirmation &&
+                        !secondConfirmedIds[m.pendingConfirmation.confirmationId]
+                          ? "Confirm high-value order (1/2)"
+                          : "Place order now"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+
+          <form
+            className="composer"
+            onSubmit={(e) => {
+              e.preventDefault();
+              sendMessage(input);
+            }}
+          >
+            <input
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="Try: spicy veg meal under ₹300 in 30 min, no peanuts…"
+              disabled={sending}
+            />
+            <button className="btn-primary" style={{ width: "auto" }} type="submit" disabled={sending}>
+              <Send size={15} /> Send
+            </button>
+          </form>
+        </main>
+
+        <aside className="side-pane">
+          <div className="side-tabs">
+            <button
+              className={`side-tab ${sideTab === "cart" ? "active" : ""}`}
+              onClick={() => setSideTab("cart")}
+            >
+              <ShoppingBag size={14} style={{ verticalAlign: "middle", marginRight: 5 }} />
+              Cart ({cart?.items.reduce((s, i) => s + i.quantity, 0) ?? 0})
+            </button>
+            <button
+              className={`side-tab ${sideTab === "orders" ? "active" : ""}`}
+              onClick={() => setSideTab("orders")}
+            >
+              <Package size={14} style={{ verticalAlign: "middle", marginRight: 5 }} />
+              Orders ({orders.length})
+            </button>
+          </div>
+
+          <div className="side-body">
+            {sideTab === "cart" ? (
+              !cart || cart.items.length === 0 ? (
+                <div className="empty-state">Your cart is empty. Ask Genie to add a dish!</div>
+              ) : (
+                <>
+                  <div className="cart-rest">
+                    <span>{cart.restaurantName}</span>
+                    <button
+                      className="btn-ghost"
+                      style={{ padding: "4px 8px", fontSize: 11 }}
+                      onClick={() => api.clearCart().then((r) => setCart(r.cart))}
+                    >
+                      <Trash2 size={12} /> Clear
+                    </button>
+                  </div>
+
+                  {cart.items.map((item) => (
+                    <div key={item.dishId} className="cart-item">
+                      <div className="cart-item-top">
+                        <span>{item.dishName}</span>
+                        <span>₹{item.lineTotal}</span>
+                      </div>
+                      <div className="cart-item-meta">
+                        {item.vegType.toUpperCase()} · spice {item.spiceLevel}/5 · ~{item.etaMinutes} min
+                      </div>
+                      <div className="qty-bar">
+                        <span style={{ fontSize: 12, color: "var(--text-muted)" }}>₹{item.unitPrice} each</span>
+                        <div className="qty-controls">
+                          <button
+                            onClick={() =>
+                              api.updateCartItem(item.dishId, item.quantity - 1).then((r) => setCart(r.cart))
+                            }
+                          >
+                            −
+                          </button>
+                          <span style={{ fontSize: 13, fontWeight: 600 }}>{item.quantity}</span>
+                          <button
+                            onClick={() =>
+                              api.updateCartItem(item.dishId, item.quantity + 1).then((r) => setCart(r.cart))
+                            }
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+
+                  <div className="totals-box">
+                    <div className="total-row">
+                      <span>Subtotal</span>
+                      <span>₹{cart.subtotal}</span>
+                    </div>
+                    <div className="total-row">
+                      <span>Tax (5%)</span>
+                      <span>₹{cart.tax}</span>
+                    </div>
+                    <div className="total-row">
+                      <span>Delivery</span>
+                      <span>{cart.deliveryFee === 0 ? "FREE" : `₹${cart.deliveryFee}`}</span>
+                    </div>
+                    <div className="total-row">
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <Clock size={12} /> ETA
+                      </span>
+                      <span>~{cart.estimatedEtaMinutes} min</span>
+                    </div>
+                    <div className="total-row grand">
+                      <span>Total</span>
+                      <span>₹{cart.total}</span>
+                    </div>
+                  </div>
+
+                  <button
+                    className="btn-primary"
+                    style={{ marginTop: 12 }}
+                    onClick={handleCheckoutFromCart}
+                  >
+                    Preview & Confirm Order
+                  </button>
+                </>
+              )
+            ) : orders.length === 0 ? (
+              <div className="empty-state">No orders yet. Live tracking will appear here once placed.</div>
+            ) : (
+              orders.map((order) => {
+                const currentIdx = ORDER_STAGES.indexOf(order.status);
+                const isCancelled = order.status === "CANCELLED";
+                return (
+                  <div key={order.orderId} className="order-card">
+                    <div className="order-head">
+                      <span>{order.orderId}</span>
+                      <span className={`pill ${isCancelled ? "allergen" : "diet"}`}>{order.status}</span>
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+                      {order.restaurantName} · ₹{order.total} · ~{order.estimatedEtaMinutes} min
+                    </div>
+
+                    {!isCancelled && (
+                      <div className="status-steps">
+                        {ORDER_STAGES.map((st, idx) => (
+                          <div key={st} className={`status-step ${idx <= currentIdx ? "done" : ""}`}>
+                            <span>{idx <= currentIdx ? "●" : "○"}</span>
+                            <span>{st.replace(/_/g, " ")}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {!isCancelled && order.status !== "DELIVERED" && (
+                      <button
+                        className="btn-ghost"
+                        style={{ marginTop: 10, width: "100%", justifyContent: "center" }}
+                        onClick={() => api.cancelOrder(order.orderId).then(() => refreshSideData())}
+                      >
+                        Cancel order
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </aside>
+      </div>
+
+      {profileOpen && (
+        <ProfileModal
+          user={user}
+          onClose={() => setProfileOpen(false)}
+          onSaved={(updated) => {
+            setUser(updated);
+            setProfileOpen(false);
+            void refreshSideData();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function ProfileModal({
+  user,
+  onClose,
+  onSaved,
+}: {
+  user: UserProfile;
+  onClose: () => void;
+  onSaved: (u: UserProfile) => void;
+}) {
+  const [diet, setDiet] = useState(user.diet);
+  const [city, setCity] = useState(user.city);
+  const [address, setAddress] = useState(user.address);
+  const [allergens, setAllergens] = useState(user.allergens.join(", "));
+  const [budget, setBudget] = useState(String(user.budget));
+  const [saving, setSaving] = useState(false);
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const res = await api.updateProfile({
+        diet,
+        city,
+        address,
+        allergens: allergens
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        budget: Number(budget) || 500,
+      });
+      onSaved(res.user);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <h3 style={{ marginBottom: 14 }}>Dietary Profile & Address</h3>
+        <form onSubmit={save}>
+          <div className="field-row">
+            <div className="field">
+              <label>Diet</label>
+              <select value={diet} onChange={(e) => setDiet(e.target.value as UserProfile["diet"])}>
+                <option value="veg">Veg</option>
+                <option value="jain">Jain</option>
+                <option value="eggetarian">Eggetarian</option>
+                <option value="nonveg">Non-veg</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>City</label>
+              <select value={city} onChange={(e) => setCity(e.target.value)}>
+                <option>Bengaluru</option>
+                <option>Mumbai</option>
+                <option>Delhi</option>
+                <option>Hyderabad</option>
+                <option>Chennai</option>
+                <option>Pune</option>
+              </select>
+            </div>
+          </div>
+          <div className="field">
+            <label>Allergens (comma-separated)</label>
+            <input value={allergens} onChange={(e) => setAllergens(e.target.value)} />
+          </div>
+          <div className="field-row">
+            <div className="field">
+              <label>Default budget (₹)</label>
+              <input type="number" value={budget} onChange={(e) => setBudget(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Address</label>
+              <input value={address} onChange={(e) => setAddress(e.target.value)} />
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+            <button type="button" className="btn-ghost" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" className="btn-primary" disabled={saving}>
+              {saving ? "Saving…" : "Save changes"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
