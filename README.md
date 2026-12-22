@@ -134,6 +134,16 @@ npm run eval
 - Architecture diagram, data model, and design trade-offs: [ARCHITECTURE.md](./ARCHITECTURE.md)
 - Environment template: [.env.example](./.env.example)
 
+## Deploy on Render (Free Tier)
+
+This repo includes a [`render.yaml`](./render.yaml) Blueprint that deploys **both the React frontend and Express/MCP backend** as one free web service.
+
+1. Go to [dashboard.render.com](https://dashboard.render.com) → **New +** → **Blueprint**.
+2. Connect your GitHub repo `arbitcoper/twiggy-genie`.
+3. Fill in `GEMINI_API_KEY` (and optionally `OPENAI_API_KEY` for Groq fallback). `JWT_SECRET` is auto-generated.
+4. Click **Apply** and wait ~2 minutes for the build.
+5. *(Recommended)* Add a free uptime check on [UptimeRobot](https://uptimerobot.com) or [cron-job.org](https://cron-job.org) pinging `GET https://<your-app>.onrender.com/api/health` every 10 minutes so the free instance stays awake through **31 January 2027**.
+
 ## AI Usage Log
 
 Built solo with AI coding assistance (Gemini in Antigravity) for rapid scaffolding of the TypeScript/Express backend, Streamable HTTP MCP server, React UI, test suite, and documentation. All guardrail logic, dataset inspection (including discovering the `peanuts`/`peanut` mismatch, 8 injected descriptions, and 0 open veg Biryani dishes in Pune), eval debugging, and git commits were reviewed and verified with automated tests.
