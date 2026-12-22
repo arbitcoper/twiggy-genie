@@ -92,6 +92,7 @@ export interface OrderConfirmation {
   total: number;
   requiresSecondConfirmation: boolean;
   secondConfirmationId?: string;
+  approvalStage: number; // 0 = awaiting approval, 1 = first approval granted (high-value needs 2nd), 2 = ready
   createdAt: number;
   expiresAt: number;
   used: boolean;

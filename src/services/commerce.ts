@@ -563,6 +563,7 @@ export class CommerceService {
       total: cart.total,
       requiresSecondConfirmation: secondConfirmRequired,
       secondConfirmationId,
+      approvalStage: 0,
       createdAt: Date.now(),
       expiresAt: Date.now() + CONFIG.confirmationTtlMs,
       used: false,
