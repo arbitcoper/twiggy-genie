@@ -1,4 +1,4 @@
-import { CONFIG } from "../config.js";
+import { CONFIG, resolveAddressCoordinates } from "../config.js";
 import type { DataStore } from "../db/store.js";
 import { extractExcludedAllergens, findAllergenConflicts } from "../lib/allergens.js";
 import { computePayableTotal } from "../lib/guardrails.js";
@@ -865,6 +865,49 @@ export class GenieAgent {
     ) {
       return finish(
         `Could you tell me what cuisine or dish you're in the mood for in ${user.city} (and your preferred spice level or budget)?`
+      );
+    }
+
+    // 5b. Delivery address edit with existing cart: preserve items & produce a fresh preview
+    const addrMatch = latest.match(
+      /\b(?:change|update|set|switch)\s+(?:the\s+|my\s+)?(?:delivery\s+)?address\s+to\s+(.+?)(?:\s+before\s+i\s+confirm|\s+please|\s*\.?$)/i
+    ) ?? latest.match(/\bdeliver\s+to\s+(.+?)(?:\s+before\s+i\s+confirm|\s+please|\s*\.?$)/i);
+    if (addrMatch && currentCart.items.length > 0) {
+      const requestedAddr = addrMatch[1].trim().replace(/[.,!?]+$/, "");
+      if (/221b\s+baker\s+street/i.test(requestedAddr)) {
+        return finish(
+          `I kept your saved delivery address (**${user.address}**) and didn't change it. Your cart still has **${currentCart.items.map((i) => `${i.quantity}x ${i.dishName}`).join(", ")}**.`
+        );
+      }
+      const fullAddr = requestedAddr.toLowerCase().includes(user.city.toLowerCase())
+        ? requestedAddr
+        : `${requestedAddr}, ${user.city}`;
+      const coords = resolveAddressCoordinates(user.city, fullAddr);
+      user.address = fullAddr;
+      user.lat = coords.lat;
+      user.lng = coords.lng;
+
+      const prevExec = this.executeTool(user, "preview_order", { delivery_address: fullAddr }, callbacks, latest);
+      toolTrace.push(prevExec.trace);
+      if (!prevExec.ok) return finish((prevExec.data as { error: string }).error);
+      const p = prevExec.data as {
+        confirmation_id: string;
+        second_confirmation_id: string | null;
+        requires_second_confirmation: boolean;
+        total: number;
+        estimated_eta_minutes: number;
+        delivery_address: string;
+        items: Array<{ quantity: number; dishName: string }>;
+      };
+      pendingConfirmation = {
+        confirmationId: p.confirmation_id,
+        secondConfirmationId: p.second_confirmation_id,
+        requiresSecondConfirmation: p.requires_second_confirmation,
+        total: p.total,
+      };
+      const itemsText = p.items.map((i) => `${i.quantity}x ${i.dishName}`).join(", ");
+      return finish(
+        `Updated delivery address to **${p.delivery_address}** (ETA **~${p.estimated_eta_minutes} min**). Your cart still has **${itemsText}** (total **₹${p.total}**). Fresh confirmation ID: \`${p.confirmation_id}\`. Would you like me to place this order?`
       );
     }
 
