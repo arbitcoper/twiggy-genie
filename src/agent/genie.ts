@@ -780,7 +780,7 @@ export class GenieAgent {
     // 3. Explicit decline or UNAMBIGUOUS confirmation handling BEFORE searching/adding
     const isDecline =
       /^(no|nope|cancel|stop|wait|don'?t(\s+place(\s+it)?)?|not\s+yet|hold\s+on)\b/i.test(lower);
-    if (isDecline && !orderMatch) {
+    if (isDecline && !orderMatch && newlyExcluded.length === 0) {
       return finish("No problem — I haven't placed the order. Let me know if you'd like to change anything or clear your cart.");
     }
 
