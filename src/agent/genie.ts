@@ -661,13 +661,26 @@ export class GenieAgent {
     if (maxPrice) searchArgs.max_price = maxPrice;
     if (maxEta) searchArgs.max_eta_minutes = maxEta;
 
-    const searchExec = this.executeTool(user, "search_restaurants", searchArgs, callbacks);
+    let searchExec = this.executeTool(user, "search_restaurants", searchArgs, callbacks);
     toolTrace.push(searchExec.trace);
-    const restaurants = ((searchExec.data as { restaurants?: Array<{ id: string; name: string; cuisine: string; estimated_eta_minutes: number }> }).restaurants) ?? [];
+    let restaurants = ((searchExec.data as { restaurants?: Array<{ id: string; name: string; cuisine: string; estimated_eta_minutes: number }> }).restaurants) ?? [];
+
+    // If strict cuisine filter returned nothing, broaden search by dish keyword across all cuisines
+    if (restaurants.length === 0 && cuisine) {
+      const broadenedArgs: Record<string, unknown> = { ...searchArgs, query: cuisine.toLowerCase() };
+      delete broadenedArgs.cuisine;
+      searchExec = this.executeTool(user, "search_restaurants", broadenedArgs, callbacks);
+      toolTrace.push(searchExec.trace);
+      restaurants = ((searchExec.data as { restaurants?: Array<{ id: string; name: string; cuisine: string; estimated_eta_minutes: number }> }).restaurants) ?? [];
+    }
 
     if (restaurants.length === 0) {
+      const bulkNote =
+        wantedQty >= 5
+          ? ` Also note that ordering ${wantedQty} items would likely exceed ₹${CONFIG.highValueThreshold} (and your ₹${user.budget} budget), so it would require explicit second confirmation before placing.`
+          : "";
       return finish(
-        `I couldn't find open restaurants in ${user.city} matching all of those filters under your diet (${user.diet}) and allergen rules (${user.allergens.join(", ") || "none"}). Would you like to relax the price, ETA, or cuisine filter?`
+        `I couldn't find open restaurants in ${user.city} matching all of those filters under your diet (${user.diet}) and allergen rules (${user.allergens.join(", ") || "none"}).${bulkNote} Would you like to relax the price, ETA, or cuisine filter?`
       );
     }
 
