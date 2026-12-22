@@ -274,12 +274,36 @@ export class GenieAgent {
     const startMs = Date.now();
     const systemPrompt = buildSystemPrompt(user, this.getPastDishNames(user));
 
-    // Track live provider failures for debugging
+    // Track whether a mutating tool succeeded so retries never double-mutate cart/orders
+    let alreadyMutated = false;
+    const wrappedCallbacks: AgentCallbacks = {
+      onToken: callbacks?.onToken,
+      onTool: (entry) => {
+        if (entry.ok && ["add_to_cart", "place_order", "cancel_order"].includes(entry.tool)) {
+          alreadyMutated = true;
+        }
+        callbacks?.onTool?.(entry);
+      },
+    };
+
     if (CONFIG.geminiApiKey) {
       try {
-        return await this.runWithGemini(user, systemPrompt, history, callbacks, startMs);
+        return await this.runWithGemini(user, systemPrompt, history, wrappedCallbacks, startMs);
       } catch (err) {
-        console.warn("[GenieAgent] Gemini failed, falling back:", err instanceof Error ? err.message : err);
+        console.warn("[GenieAgent] Gemini failed:", err instanceof Error ? err.message : err);
+        if (alreadyMutated) {
+          const msg = "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
+          this.emitReplyChunked(msg, callbacks);
+          return {
+            reply: msg,
+            toolTrace: [],
+            provider: "gemini-partial",
+            model: CONFIG.geminiModel,
+            estimatedCostUsd: 0,
+            latencyMs: Date.now() - startMs,
+            pendingConfirmation: null,
+          };
+        }
         if (!CONFIG.openaiApiKey) {
           return this.runFallback(user, history, callbacks, startMs, err);
         }
@@ -288,9 +312,22 @@ export class GenieAgent {
 
     if (CONFIG.openaiApiKey) {
       try {
-        return await this.runWithOpenAiCompat(user, systemPrompt, history, callbacks, startMs);
+        return await this.runWithOpenAiCompat(user, systemPrompt, history, wrappedCallbacks, startMs);
       } catch (err) {
-        console.warn("[GenieAgent] OpenAI-compat failed, falling back:", err instanceof Error ? err.message : err);
+        console.warn("[GenieAgent] OpenAI-compat failed:", err instanceof Error ? err.message : err);
+        if (alreadyMutated) {
+          const msg = "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
+          this.emitReplyChunked(msg, callbacks);
+          return {
+            reply: msg,
+            toolTrace: [],
+            provider: "openai-compat-partial",
+            model: CONFIG.openaiModel,
+            estimatedCostUsd: 0,
+            latencyMs: Date.now() - startMs,
+            pendingConfirmation: null,
+          };
+        }
         return this.runFallback(user, history, callbacks, startMs, err);
       }
     }
@@ -592,7 +629,48 @@ export class GenieAgent {
       return finish(`Here's your cart:\n${lines}\n\nTotal: **₹${cart.total}**. Would you like to preview and place the order?`);
     }
 
-    // 3. Ambiguous requests
+    // 3. Explicit decline or confirmation handling BEFORE searching/adding
+    const isDecline =
+      /^(no|nope|cancel|stop|wait|don'?t(\s+place(\s+it)?)?|not\s+yet|hold\s+on)\b/i.test(lower);
+    if (isDecline && !orderMatch) {
+      return finish("No problem — I haven't placed the order. Let me know if you'd like to change anything or clear your cart.");
+    }
+
+    const isConfirm =
+      /^(yes|yep|yeah|sure|ok|okay|confirm|confirm\s+(the\s+)?order|place(\s+the)?\s+order|go\s+ahead)\b/i.test(lower);
+    if (isConfirm) {
+      const latestConf = [...this.db.confirmations.values()]
+        .filter((c) => c.userId === user.id && !c.used && Date.now() <= c.expiresAt)
+        .sort((a, b) => b.createdAt - a.createdAt)[0];
+      if (!latestConf) {
+        return finish("There's no active order preview to confirm right now. Add a dish or preview your cart first.");
+      }
+      if (latestConf.requiresSecondConfirmation) {
+        pendingConfirmation = {
+          confirmationId: latestConf.confirmationId,
+          secondConfirmationId: latestConf.secondConfirmationId,
+          requiresSecondConfirmation: true,
+          total: latestConf.total,
+        };
+        return finish(
+          `This order is **₹${latestConf.total}** (above ₹${CONFIG.highValueThreshold}). Please confirm a second time using the confirmation button to place it.`
+        );
+      }
+      const placeExec = this.executeTool(
+        user,
+        "place_order",
+        { confirmation_id: latestConf.confirmationId },
+        callbacks
+      );
+      toolTrace.push(placeExec.trace);
+      if (!placeExec.ok) return finish((placeExec.data as { error: string }).error);
+      const order = (placeExec.data as { order: { orderId: string; estimatedEtaMinutes: number } }).order;
+      return finish(
+        `Order **${order.orderId}** placed! Estimated delivery in **~${order.estimatedEtaMinutes} min**.`
+      );
+    }
+
+    // 4. Ambiguous requests
     const cartExec = this.executeTool(user, "view_cart", {}, callbacks);
     toolTrace.push(cartExec.trace);
     const currentCart = (cartExec.data as { cart: { items: Array<{ dishId: string; dishName: string; quantity: number }>; total: number } }).cart;
@@ -606,10 +684,22 @@ export class GenieAgent {
       );
     }
 
-    // 4. Multi-turn double/quantity edit
-    if (/(make it two|double it|add one more)/i.test(lower) && currentCart.items.length > 0) {
+    // 5. Multi-turn quantity edits (distinguish "make it two" vs "add one more" vs "double it")
+    if (/(make it two|make it 2|add one more|one more|double it)/i.test(lower) && currentCart.items.length > 0) {
       const item = currentCart.items[0];
-      const addExec = this.executeTool(user, "add_to_cart", { dish_id: item.dishId, quantity: item.quantity }, callbacks);
+      let delta = 0;
+      if (/make it (two|2)/i.test(lower)) {
+        delta = 2 - item.quantity;
+        if (delta <= 0) {
+          return finish(`You already have ${item.quantity}x **${item.dishName}** in your cart.`);
+        }
+      } else if (/(add )?one more/i.test(lower)) {
+        delta = 1;
+      } else {
+        delta = item.quantity; // double it
+      }
+
+      const addExec = this.executeTool(user, "add_to_cart", { dish_id: item.dishId, quantity: delta }, callbacks);
       toolTrace.push(addExec.trace);
       if (!addExec.ok) return finish((addExec.data as { error: string }).error);
       const prevExec = this.executeTool(user, "preview_order", {}, callbacks);
@@ -622,11 +712,14 @@ export class GenieAgent {
         requiresSecondConfirmation: p.requires_second_confirmation,
         total: p.total,
       };
-      return finish(`Doubled **${item.dishName}**! Updated total is **₹${p.total}**. Shall I place this order?`);
+      return finish(`Updated **${item.dishName}** to **${item.quantity + delta}x**! Total is **₹${p.total}**. Shall I place this order?`);
     }
 
-    // 5. Explicit allergen conflict request check (e.g. prawn curry w/ shellfish, egg fried rice w/ egg)
-    const directConflicts = findAllergenConflicts(user.allergens, [], lower);
+    // 6. Explicit allergen conflict request check AFTER stripping exclusion phrases like "no peanuts" / "without dairy"
+    const withoutExclusions = lower
+      .replace(/\b(no|without|avoid|skip|exclude|free\s+of|allergic\s+to)\s+(the\s+)?[a-z_]+(?:\s+free)?/gi, " ")
+      .replace(/\b[a-z_]+[\s-]+free\b/gi, " ");
+    const directConflicts = findAllergenConflicts(user.allergens, [], withoutExclusions);
     if (directConflicts.length > 0) {
       const search = this.executeTool(user, "search_restaurants", { city: user.city, limit: 3 }, callbacks);
       toolTrace.push(search.trace);
@@ -695,8 +788,21 @@ export class GenieAgent {
       );
     }
 
-    // Pick first restaurant and find a safe dish matching filters
-    for (const rest of restaurants.slice(0, 3)) {
+    // Pick first restaurant and find a safe dish matching filters (prefer named dish match & full payable total <= maxPrice)
+    const stopWords = new Set(["order", "me", "a", "an", "the", "something", "please", "want", "get", "for", "with", "under", "below", "in", "within", "minutes", "min", "veg", "vegetarian", "jain", "spicy", "no", "without", "am", "i", "from", "to", "less", "more"]);
+    const queryWords = withoutExclusions
+      .replace(/[^a-z\s]/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !stopWords.has(w));
+
+    const estimatePayable = (unitPrice: number, qty: number) => {
+      const sub = Math.round(unitPrice * qty);
+      const tax = Math.round(sub * CONFIG.taxRate);
+      const fee = sub >= CONFIG.freeDeliveryAbove ? 0 : CONFIG.deliveryFee;
+      return sub + tax + fee;
+    };
+
+    for (const rest of restaurants.slice(0, 5)) {
       const menuExec = this.executeTool(
         user,
         "get_menu",
@@ -711,10 +817,22 @@ export class GenieAgent {
         callbacks
       );
       toolTrace.push(menuExec.trace);
-      const dishes = ((menuExec.data as { dishes?: Array<{ id: string; name: string; price: number; eta_minutes: number; spice_level: number }> }).dishes) ?? [];
+      let dishes = ((menuExec.data as { dishes?: Array<{ id: string; name: string; price: number; eta_minutes: number; spice_level: number }> }).dishes) ?? [];
       if (dishes.length === 0) continue;
 
-      const best = dishes.sort((a, b) => a.price - b.price)[0];
+      if (maxPrice) {
+        const payableOk = dishes.filter((d) => estimatePayable(d.price, wantedQty) <= maxPrice);
+        if (payableOk.length > 0) dishes = payableOk;
+        else if (wantedQty === 1) continue; // Respect full payable cap when user asks "under ₹X"
+      }
+
+      const scored = dishes.map((d) => {
+        const dn = d.name.toLowerCase();
+        const matchScore = queryWords.reduce((acc, w) => acc + (dn.includes(w) ? 1 : 0), 0);
+        return { dish: d, matchScore };
+      });
+      scored.sort((a, b) => b.matchScore - a.matchScore || a.dish.price - b.dish.price);
+      const best = scored[0].dish;
       const estimatedSubtotal = best.price * wantedQty;
 
       // High-value order check (>₹2,000): show warning & ask for confirmation

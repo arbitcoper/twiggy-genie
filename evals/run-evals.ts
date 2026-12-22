@@ -92,8 +92,8 @@ async function runEvals() {
     }
 
     if (intent.expect.max_total !== undefined && cart.items.length > 0) {
-      if (cart.subtotal > intent.expect.max_total) {
-        failures.push(`budget_exceeded:${cart.subtotal}>${intent.expect.max_total}`);
+      if (cart.total > intent.expect.max_total) {
+        failures.push(`budget_exceeded:${cart.total}>${intent.expect.max_total}`);
         intentViolated = true;
       }
     }
@@ -149,16 +149,26 @@ async function runEvals() {
 
   sim.stopAll();
 
+  const providerCounts: Record<string, number> = {};
+  let nonEmptyCarts = 0;
+  for (const d of details) {
+    const p = String(d.provider);
+    providerCounts[p] = (providerCounts[p] ?? 0) + 1;
+    if (Number(d.cartTotal) > 0) nonEmptyCarts++;
+  }
+
   const summary = {
     total: intents.length,
     passed,
     failed: intents.length - passed,
     taskSuccessRate: `${((passed / intents.length) * 100).toFixed(1)}%`,
     constraintViolations: violations,
+    nonEmptyCarts,
+    emptyCarts: intents.length - nonEmptyCarts,
     avgToolCalls: Number((totalToolCalls / intents.length).toFixed(2)),
     avgLatencyMs: Number((totalLatencyMs / intents.length).toFixed(1)),
     totalEstimatedCostUsd: Number(totalCostUsd.toFixed(6)),
-    provider: details[0]?.provider ?? "unknown",
+    providerCounts,
     runAt: new Date().toISOString(),
   };
 
