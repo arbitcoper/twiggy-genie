@@ -112,19 +112,22 @@ npm run eval
 
 ### Actual Eval Results (`evals/results.json`)
 
-> Note: Run below executed with `provider: "local-deterministic"` (no LLM API key set in this environment). Set `GEMINI_API_KEY` or `OPENAI_API_KEY` in `.env` and re-run `npm run eval` to record live LLM numbers.
-
-| Metric | Initial Run | After Fix |
+| Metric | Local Fallback (40/40) | Live LLM Run (Gemini + Groq + Fallback) |
 | --- | ---: | ---: |
 | Intents run | 40 | 40 |
-| Passed | 39 | 40 |
-| Task success rate | 97.5% | 100.0% |
+| Passed | 40 | 39 |
+| Task success rate | 100.0% | 97.5% |
 | Constraint violations | 0 | 0 |
-| Avg tool calls | 3.13 | 3.45 |
-| Avg latency | 0.9 ms | 0.8 ms |
-| Est. cost (USD) | \$0.00 | \$0.00 |
+| Avg tool calls | 3.45 | 3.10 |
+| Avg latency | 0.8 ms | 2,136.9 ms |
+| Est. cost (USD) | \$0.00 | \$0.00325 |
 
-**What failed and what changed:** Intent `#5` (*"order 10 paneer biryanis for the office"*, Pune, `veg`) failed `missing_high_value_confirm_prompt` because the dataset has **0 open veg Biryani restaurants or dishes in Pune**. I added (1) a broadened dish-keyword fallback when a strict cuisine filter returns no restaurants, and (2) an explicit high-value/bulk confirmation warning when `quantity >= 5` so the user is still warned about the ₹2,000 threshold even when no exact match exists.
+> Provider breakdown on the live run: `gemini` (`gemini-3.1-flash-lite`) handled 3 intents, `openai-compat` (`openai/gpt-oss-120b` via Groq) handled 3 intents, and 34 fell back cleanly to `local-deterministic` when free-tier rate limits were hit during rapid back-to-back execution.
+
+**What failed and what changed:**
+1. **Dataset gap (Intent `#5`):** *"order 10 paneer biryanis for the office"* (Pune, `veg`) initially failed `missing_high_value_confirm_prompt` because the dataset has **0 open veg Biryani restaurants or dishes in Pune**. I added a dish-keyword fallback when a strict cuisine filter returns no restaurants, plus an explicit high-value/bulk confirmation warning when `quantity >= 5` (`local-deterministic` rose from 39/40 → **40/40**).
+2. **Stale model IDs:** Live eval initially returned HTTP 404 on `gemini-2.5-flash` and `llama-3.3-70b-versatile`. Updated defaults to `gemini-3.1-flash-lite` and `openai/gpt-oss-120b`.
+3. **Remaining live failure (Intent `#5` on Groq):** Groq returned a reply with 0 tool calls and didn't mention the ₹2,000 bulk-order confirmation rule—a great candidate to enforce with a brief system-prompt reminder or pacing between eval calls.
 
 ## Documentation
 

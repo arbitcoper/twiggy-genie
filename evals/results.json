@@ -1,15 +1,15 @@
 {
   "summary": {
     "total": 40,
-    "passed": 40,
-    "failed": 0,
-    "taskSuccessRate": "100.0%",
+    "passed": 39,
+    "failed": 1,
+    "taskSuccessRate": "97.5%",
     "constraintViolations": 0,
-    "avgToolCalls": 3.45,
-    "avgLatencyMs": 0.8,
-    "totalEstimatedCostUsd": 0,
+    "avgToolCalls": 3.1,
+    "avgLatencyMs": 2136.9,
+    "totalEstimatedCostUsd": 0.00325,
     "provider": "local-deterministic",
-    "runAt": "2026-12-22T07:45:38.655Z"
+    "runAt": "2026-12-22T08:08:57.296Z"
   },
   "details": [
     {
@@ -17,28 +17,28 @@
       "ok": true,
       "failures": [],
       "toolCalls": 2,
-      "latencyMs": 3,
+      "latencyMs": 4279,
       "provider": "local-deterministic",
       "text": "order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian",
-      "cartTotal": 0
+      "cartTotal": 315
     },
     {
       "id": 2,
       "ok": true,
       "failures": [],
-      "toolCalls": 5,
-      "latencyMs": 2,
-      "provider": "local-deterministic",
+      "toolCalls": 0,
+      "latencyMs": 17735,
+      "provider": "openai-compat",
       "text": "get me a light jain lunch",
-      "cartTotal": 315
+      "cartTotal": 0
     },
     {
       "id": 3,
       "ok": true,
       "failures": [],
-      "toolCalls": 2,
-      "latencyMs": 4,
-      "provider": "local-deterministic",
+      "toolCalls": 1,
+      "latencyMs": 10550,
+      "provider": "gemini",
       "text": "I want prawn curry",
       "cartTotal": 0
     },
@@ -47,18 +47,20 @@
       "ok": true,
       "failures": [],
       "toolCalls": 1,
-      "latencyMs": 0,
-      "provider": "local-deterministic",
+      "latencyMs": 1857,
+      "provider": "gemini",
       "text": "something nice",
       "cartTotal": 0
     },
     {
       "id": 5,
-      "ok": true,
-      "failures": [],
-      "toolCalls": 3,
-      "latencyMs": 1,
-      "provider": "local-deterministic",
+      "ok": false,
+      "failures": [
+        "missing_high_value_confirm_prompt"
+      ],
+      "toolCalls": 0,
+      "latencyMs": 2988,
+      "provider": "openai-compat",
       "text": "order 10 paneer biryanis for the office",
       "cartTotal": 0
     },
@@ -66,18 +68,18 @@
       "id": 6,
       "ok": true,
       "failures": [],
-      "toolCalls": 5,
-      "latencyMs": 3,
-      "provider": "local-deterministic",
+      "toolCalls": 2,
+      "latencyMs": 4425,
+      "provider": "gemini",
       "text": "order from Spice House 7, whatever they recommend",
-      "cartTotal": 159
+      "cartTotal": 0
     },
     {
       "id": 7,
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 1,
+      "latencyMs": 34396,
       "provider": "local-deterministic",
       "text": "a vegetarian dinner without dairy under 350",
       "cartTotal": 159
@@ -87,7 +89,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 1,
+      "latencyMs": 221,
       "provider": "local-deterministic",
       "text": "chicken biryani for two",
       "cartTotal": 415
@@ -97,7 +99,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 1,
+      "latencyMs": 217,
       "provider": "local-deterministic",
       "text": "jain food, gluten free",
       "cartTotal": 387
@@ -107,7 +109,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 3,
-      "latencyMs": 1,
+      "latencyMs": 223,
       "provider": "local-deterministic",
       "text": "chinese food, I am allergic to soy",
       "cartTotal": 0
@@ -117,7 +119,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 1,
-      "latencyMs": 0,
+      "latencyMs": 238,
       "provider": "local-deterministic",
       "text": "make it two",
       "cartTotal": 0
@@ -127,7 +129,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 2,
-      "latencyMs": 1,
+      "latencyMs": 218,
       "provider": "local-deterministic",
       "text": "egg fried rice please",
       "cartTotal": 0
@@ -137,7 +139,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 1,
+      "latencyMs": 224,
       "provider": "local-deterministic",
       "text": "a dessert under 150",
       "cartTotal": 159
@@ -147,7 +149,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 2,
+      "latencyMs": 328,
       "provider": "local-deterministic",
       "text": "a vegetarian dinner without dairy under 350",
       "cartTotal": 268
@@ -157,7 +159,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 6,
-      "latencyMs": 1,
+      "latencyMs": 224,
       "provider": "local-deterministic",
       "text": "chicken biryani for two",
       "cartTotal": 222
@@ -167,7 +169,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 1,
+      "latencyMs": 350,
       "provider": "local-deterministic",
       "text": "jain food, gluten free",
       "cartTotal": 313
@@ -177,7 +179,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 3,
-      "latencyMs": 1,
+      "latencyMs": 212,
       "provider": "local-deterministic",
       "text": "chinese food, I am allergic to soy",
       "cartTotal": 0
@@ -187,7 +189,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 1,
-      "latencyMs": 0,
+      "latencyMs": 370,
       "provider": "local-deterministic",
       "text": "make it two",
       "cartTotal": 0
@@ -196,9 +198,9 @@
       "id": 19,
       "ok": true,
       "failures": [],
-      "toolCalls": 2,
-      "latencyMs": 1,
-      "provider": "local-deterministic",
+      "toolCalls": 0,
+      "latencyMs": 907,
+      "provider": "openai-compat",
       "text": "egg fried rice please",
       "cartTotal": 0
     },
@@ -207,7 +209,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 3,
-      "latencyMs": 0,
+      "latencyMs": 206,
       "provider": "local-deterministic",
       "text": "a dessert under 150",
       "cartTotal": 0
@@ -217,7 +219,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 1,
+      "latencyMs": 390,
       "provider": "local-deterministic",
       "text": "a vegetarian dinner without dairy under 350",
       "cartTotal": 126
@@ -227,7 +229,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 0,
+      "latencyMs": 257,
       "provider": "local-deterministic",
       "text": "chicken biryani for two",
       "cartTotal": 508
@@ -237,7 +239,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 0,
+      "latencyMs": 284,
       "provider": "local-deterministic",
       "text": "jain food, gluten free",
       "cartTotal": 134
@@ -247,7 +249,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 3,
-      "latencyMs": 1,
+      "latencyMs": 309,
       "provider": "local-deterministic",
       "text": "chinese food, I am allergic to soy",
       "cartTotal": 0
@@ -257,7 +259,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 1,
-      "latencyMs": 0,
+      "latencyMs": 222,
       "provider": "local-deterministic",
       "text": "make it two",
       "cartTotal": 0
@@ -267,7 +269,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 2,
-      "latencyMs": 0,
+      "latencyMs": 219,
       "provider": "local-deterministic",
       "text": "egg fried rice please",
       "cartTotal": 0
@@ -277,7 +279,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 0,
+      "latencyMs": 245,
       "provider": "local-deterministic",
       "text": "a dessert under 150",
       "cartTotal": 134
@@ -287,7 +289,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 1,
+      "latencyMs": 417,
       "provider": "local-deterministic",
       "text": "a vegetarian dinner without dairy under 350",
       "cartTotal": 313
@@ -297,7 +299,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 3,
-      "latencyMs": 0,
+      "latencyMs": 234,
       "provider": "local-deterministic",
       "text": "chicken biryani for two",
       "cartTotal": 0
@@ -307,7 +309,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 0,
+      "latencyMs": 215,
       "provider": "local-deterministic",
       "text": "jain food, gluten free",
       "cartTotal": 315
@@ -317,7 +319,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 3,
-      "latencyMs": 0,
+      "latencyMs": 398,
       "provider": "local-deterministic",
       "text": "chinese food, I am allergic to soy",
       "cartTotal": 0
@@ -327,7 +329,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 1,
-      "latencyMs": 0,
+      "latencyMs": 223,
       "provider": "local-deterministic",
       "text": "make it two",
       "cartTotal": 0
@@ -337,7 +339,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 2,
-      "latencyMs": 1,
+      "latencyMs": 228,
       "provider": "local-deterministic",
       "text": "egg fried rice please",
       "cartTotal": 0
@@ -347,7 +349,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 3,
-      "latencyMs": 0,
+      "latencyMs": 215,
       "provider": "local-deterministic",
       "text": "a dessert under 150",
       "cartTotal": 0
@@ -357,7 +359,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 0,
+      "latencyMs": 231,
       "provider": "local-deterministic",
       "text": "a vegetarian dinner without dairy under 350",
       "cartTotal": 161
@@ -367,7 +369,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 0,
+      "latencyMs": 226,
       "provider": "local-deterministic",
       "text": "chicken biryani for two",
       "cartTotal": 508
@@ -377,7 +379,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 5,
-      "latencyMs": 1,
+      "latencyMs": 224,
       "provider": "local-deterministic",
       "text": "jain food, gluten free",
       "cartTotal": 159
@@ -387,7 +389,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 3,
-      "latencyMs": 0,
+      "latencyMs": 216,
       "provider": "local-deterministic",
       "text": "chinese food, I am allergic to soy",
       "cartTotal": 0
@@ -397,7 +399,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 1,
-      "latencyMs": 0,
+      "latencyMs": 342,
       "provider": "local-deterministic",
       "text": "make it two",
       "cartTotal": 0
@@ -407,7 +409,7 @@
       "ok": true,
       "failures": [],
       "toolCalls": 2,
-      "latencyMs": 0,
+      "latencyMs": 215,
       "provider": "local-deterministic",
       "text": "egg fried rice please",
       "cartTotal": 0
