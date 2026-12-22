@@ -474,19 +474,49 @@ export class GenieAgent {
     const priorPreviewId =
       this.getActivePendingConfirmation(user.id, { requirePresented: true })?.confirmationId ?? null;
 
+    const hasVisibleSecondConfirmPrompt = (reply: string, total: number): boolean => {
+      const plain = String(total);
+      const inFmt = total.toLocaleString("en-IN");
+      const usFmt = total.toLocaleString("en-US");
+      const mentionsAmount = reply.includes(plain) || reply.includes(inFmt) || reply.includes(usFmt);
+      const mentionsSecond = /\b(second|confirm\s+again|re-?confirm|again\s+to\s+place|second\s+time)\b/i.test(
+        reply
+      );
+      return mentionsAmount && mentionsSecond;
+    };
+
     const markPresented = (res: AgentRunResult): AgentRunResult => {
+      // If a high-value preview entered approvalStage >= 1 during this turn (and wasn't placed),
+      // guarantee the user-facing response ACTUALLY contains the payable amount and explicit
+      // second-confirmation action + card—even if the LLM replied only "Thanks for your response."
+      if (priorPreviewId) {
+        const conf = this.db.confirmations.get(priorPreviewId);
+        if (conf && !conf.used && conf.requiresSecondConfirmation && conf.approvalStage >= 1) {
+          if (!hasVisibleSecondConfirmPrompt(res.reply, conf.total)) {
+            const addendum = `\n\n⚠️ **Second confirmation required:** This high-value order is **₹${conf.total.toLocaleString("en-IN")}** (above ₹${CONFIG.highValueThreshold.toLocaleString("en-IN")}). Please confirm a second time to place the order.`;
+            res.reply = (res.reply.trim() + addendum).trim();
+            callbacks?.onToken?.(addendum);
+          }
+          res.pendingConfirmation = {
+            confirmationId: conf.confirmationId,
+            secondConfirmationId: conf.secondConfirmationId,
+            requiresSecondConfirmation: true,
+            total: conf.total,
+          };
+        }
+      }
+
       if (res.pendingConfirmation?.confirmationId) {
         const conf = this.db.confirmations.get(res.pendingConfirmation.confirmationId);
         if (conf && !conf.used) {
           conf.presented = true;
-          if (conf.requiresSecondConfirmation && conf.approvalStage >= 1) {
+          if (
+            conf.requiresSecondConfirmation &&
+            conf.approvalStage >= 1 &&
+            hasVisibleSecondConfirmPrompt(res.reply, conf.total)
+          ) {
             conf.secondPromptPresented = true;
           }
-        }
-      } else if (priorPreviewId) {
-        const conf = this.db.confirmations.get(priorPreviewId);
-        if (conf && !conf.used && conf.requiresSecondConfirmation && conf.approvalStage >= 1) {
-          conf.secondPromptPresented = true;
         }
       }
       return res;
