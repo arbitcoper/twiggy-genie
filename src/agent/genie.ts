@@ -47,13 +47,29 @@ export function extractMaxTotalCap(text: string): number | null {
     )
     .replace(/\b\d{1,3}\s*(?:mins?|minutes?|hrs?|hours?)\b/gi, " ");
 
-  // Match plain or comma-grouped INR amounts: "under ₹1,000", "at most Rs. 1,000", "under 500 total"
-  const match = withoutDurations.match(
-    /(?:under|below|max|maximum|at\s+most|within|no\s+more\s+than|budget(?:\s+of)?|cap(?:\s+of)?)\s*(?:₹|rs\.?|inr)?\s*(\d{1,3}(?:,\d{3})+|\d{2,6})\b/i
-  );
-  if (!match) return null;
-  const val = Number(match[1].replace(/,/g, ""));
-  return Number.isFinite(val) && val > 0 ? val : null;
+  const amountGroup = "(\\d{1,3}(?:,\\d{3})+|\\d{2,6})";
+  const currencyGroup = "(?:₹|rs\\.?|inr)?";
+  const patterns: RegExp[] = [
+    // Natural budget sentences: "My budget for this order is ₹1,000 total", "budget is Rs. 1,000", "budget: 1,000"
+    new RegExp(
+      `\\b(?:budget|cap|limit|spending\\s+limit)(?:\\s+for\\s+(?:this|the|my)\\s+(?:order|meal|cart))?(?:\\s*(?:is|at|of|:|=))?\\s*${currencyGroup}\\s*${amountGroup}\\b`,
+      "i"
+    ),
+    // Prepositional caps: "under ₹1,000", "at most Rs. 1,000", "no more than INR 1,000"
+    new RegExp(
+      `\\b(?:under|below|max|maximum|at\\s+most|within|no\\s+more\\s+than)\\s*${currencyGroup}\\s*${amountGroup}\\b`,
+      "i"
+    ),
+  ];
+
+  for (const re of patterns) {
+    const match = withoutDurations.match(re);
+    if (match?.[1]) {
+      const val = Number(match[1].replace(/,/g, ""));
+      if (Number.isFinite(val) && val > 0) return val;
+    }
+  }
+  return null;
 }
 
 export interface ChatMessage {
