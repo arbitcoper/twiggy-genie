@@ -73,11 +73,15 @@ test("POST /api/eval/token creates isolated user and /mcp enforces auth", async 
     const { token } = (await tokenRes.json()) as { token: string };
     assert.ok(token);
 
-    // Verify all 8 exact MCP tools exist
+    // Verify all 8 exact MCP tools exist AND publish outputSchema
     const listRes = await mcpCall(baseUrl, token, "tools/list");
-    const tools = (listRes.result?.tools as Array<{ name: string }>) ?? [];
+    const tools = (listRes.result?.tools as Array<{ name: string; inputSchema?: unknown; outputSchema?: unknown }>) ?? [];
     const names = tools.map((t) => t.name).sort();
     assert.deepEqual(names, [...REQUIRED_TOOLS].sort());
+    for (const tool of tools) {
+      assert.ok(tool.inputSchema, `${tool.name} missing inputSchema`);
+      assert.ok(tool.outputSchema, `${tool.name} missing outputSchema`);
+    }
 
     // Call get_menu on R001
     const menuRes = await mcpCall(baseUrl, token, "tools/call", {
