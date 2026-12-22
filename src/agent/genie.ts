@@ -26,13 +26,32 @@ export function isUnambiguousApproval(text: string): boolean {
   );
 }
 
-export function extractMaxTotalCap(text: string): number | null {
+export function extractMaxEtaMinutes(text: string): number | null {
   const lower = text.toLowerCase();
   const match = lower.match(
-    /(?:under|below|max|maximum|at\s+most|within|no\s+more\s+than|budget(?:\s+of)?)\s*(?:₹|rs\.?\s*)?(\d{2,5})\b/
+    /\b(?:in|within|under|below|max|at\s+most|less\s+than)\s*(\d{1,3})\s*(?:mins?|minutes?)\b/
   );
   if (!match) return null;
   const val = Number(match[1]);
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+export function extractMaxTotalCap(text: string): number | null {
+  // Strip duration phrases FIRST so "within 30 minutes" is NEVER parsed as a ₹30 budget cap
+  const withoutDurations = text
+    .toLowerCase()
+    .replace(
+      /\b(?:in|within|under|below|max|maximum|at\s+most|less\s+than|no\s+more\s+than)\s*\d{1,3}\s*(?:mins?|minutes?|hrs?|hours?)\b/gi,
+      " "
+    )
+    .replace(/\b\d{1,3}\s*(?:mins?|minutes?|hrs?|hours?)\b/gi, " ");
+
+  // Match plain or comma-grouped INR amounts: "under ₹1,000", "at most Rs. 1,000", "under 500 total"
+  const match = withoutDurations.match(
+    /(?:under|below|max|maximum|at\s+most|within|no\s+more\s+than|budget(?:\s+of)?|cap(?:\s+of)?)\s*(?:₹|rs\.?|inr)?\s*(\d{1,3}(?:,\d{3})+|\d{2,6})\b/i
+  );
+  if (!match) return null;
+  const val = Number(match[1].replace(/,/g, ""));
   return Number.isFinite(val) && val > 0 ? val : null;
 }
 
@@ -1010,7 +1029,6 @@ export class GenieAgent {
     }
 
     // 9. Search filters extraction
-    const etaMatch = lower.match(/(?:in|within|under)\s*(\d{1,3})\s*(?:min|minutes)/);
     const wordQtyMatch = lower.match(/\b(one|two|three|four|five|\d{1,2})\s+(?:x\s+)?(?:paneer|chicken|veg|biryani|dosas?|idlis?|thalis?|noodles?|rice|pizza|rolls?)/);
     const wordQtyMap: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5 };
     const wantedQty = wordQtyMatch
@@ -1020,7 +1038,7 @@ export class GenieAgent {
         : 1;
 
     const maxPrice = statedCapInTurn ?? effectiveMaxCap;
-    const maxEta = etaMatch ? Number(etaMatch[1]) : undefined;
+    const maxEta = extractMaxEtaMinutes(latest) ?? undefined;
     const isSpicy = /\bspicy\b/i.test(lower);
     const isVeg = /\b(veg|vegetarian|jain)\b/i.test(lower) || user.diet === "veg" || user.diet === "jain";
     const isJain = /\bjain\b/i.test(lower) || user.diet === "jain";
