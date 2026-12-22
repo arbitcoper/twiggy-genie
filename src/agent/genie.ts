@@ -1,9 +1,40 @@
 import { CONFIG } from "../config.js";
 import type { DataStore } from "../db/store.js";
-import { findAllergenConflicts } from "../lib/allergens.js";
+import { extractExcludedAllergens, findAllergenConflicts } from "../lib/allergens.js";
+import { computePayableTotal } from "../lib/guardrails.js";
 import { CommerceError, type CommerceService } from "../services/commerce.js";
 import type { ToolTraceEntry, UserProfile } from "../types.js";
 import { buildSystemPrompt } from "./system-prompt.js";
+
+/**
+ * Returns true ONLY for an explicit, unambiguous approval to place the active order preview.
+ * Questions ("Okay, what is the delivery ETA?"), conditionals ("Yes, if under 20 min"),
+ * declines, and edit requests return false.
+ */
+export function isUnambiguousApproval(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes("?")) return false;
+  const lower = trimmed.toLowerCase().replace(/[.!]+$/g, "").trim();
+
+  // Reject any conditional, negative, question, or edit intent
+  const disqualifiers =
+    /\b(if|unless|but|wait|hold|change|swap|replace|remove|delete|add|address|deliver\s+to|instead|when|after|maybe|eta|how\s+long|minutes?|price|cost|total|actually|no|nope|don'?t|not\s+yet|cancel|stop|what|why|where|which|can\s+you|could\s+you)\b/;
+  if (disqualifiers.test(lower)) return false;
+
+  return /^(?:yes|yep|yeah|sure|ok|okay|confirm|confirm\s+(?:the\s+|my\s+)?order|place\s+(?:the\s+|my\s+)?order|go\s+ahead|proceed|submit\s+(?:the\s+|my\s+)?order|yes,?\s*(?:please\s+)?(?:confirm|place|go\s+ahead|proceed)(?:\s+(?:the\s+|my\s+)?order)?|ok(?:ay)?,?\s*(?:confirm|place|go\s+ahead|proceed)(?:\s+(?:the\s+|my\s+)?order)?)$/.test(
+    lower
+  );
+}
+
+export function extractMaxTotalCap(text: string): number | null {
+  const lower = text.toLowerCase();
+  const match = lower.match(
+    /(?:under|below|max|maximum|at\s+most|within|no\s+more\s+than|budget(?:\s+of)?)\s*(?:₹|rs\.?\s*)?(\d{2,5})\b/
+  );
+  if (!match) return null;
+  const val = Number(match[1]);
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
 
 export interface ChatMessage {
   role: "user" | "assistant";
@@ -181,7 +212,8 @@ export class GenieAgent {
     user: UserProfile,
     name: string,
     args: Record<string, unknown>,
-    callbacks?: AgentCallbacks
+    callbacks?: AgentCallbacks,
+    latestUserMessage?: string
   ): { ok: boolean; data: unknown; trace: ToolTraceEntry } {
     const start = Date.now();
     let ok = true;
@@ -212,6 +244,14 @@ export class GenieAgent {
           );
           break;
         case "place_order":
+          // Code-enforced approval gate for ALL providers (Gemini, Groq, and fallback)
+          if (latestUserMessage !== undefined && !isUnambiguousApproval(latestUserMessage)) {
+            throw new CommerceError(
+              "Order was NOT placed because the user's message is not an unambiguous approval of the active preview. Ask the user to explicitly confirm before calling place_order.",
+              400,
+              "CONFIRMATION_REQUIRED"
+            );
+          }
           data = this.commerce.placeOrder(user, {
             confirmation_id: String(args.confirmation_id ?? ""),
             second_confirmation_id: args.second_confirmation_id
@@ -272,13 +312,27 @@ export class GenieAgent {
     callbacks?: AgentCallbacks
   ): Promise<AgentRunResult> {
     const startMs = Date.now();
+    const latestText = history[history.length - 1]?.content?.trim() ?? "";
+
+    // Extract & persist one-time allergen exclusions and lower budget caps across turns
+    const newExclusions = extractExcludedAllergens(latestText);
+    if (newExclusions.length > 0) {
+      this.commerce.addSessionExclusions(user.id, newExclusions);
+    }
+    const statedCap = extractMaxTotalCap(latestText);
+    if (statedCap !== null) {
+      this.commerce.setSessionBudgetCap(user.id, statedCap);
+    }
+
     const systemPrompt = buildSystemPrompt(user, this.getPastDishNames(user));
 
-    // Track whether a mutating tool succeeded so retries never double-mutate cart/orders
+    // Track executed tool traces and whether a mutating tool succeeded so retries never double-mutate
+    let capturedTrace: ToolTraceEntry[] = [];
     let alreadyMutated = false;
     const wrappedCallbacks: AgentCallbacks = {
       onToken: callbacks?.onToken,
       onTool: (entry) => {
+        capturedTrace.push(entry);
         if (entry.ok && ["add_to_cart", "place_order", "cancel_order"].includes(entry.tool)) {
           alreadyMutated = true;
         }
@@ -296,7 +350,7 @@ export class GenieAgent {
           this.emitReplyChunked(msg, callbacks);
           return {
             reply: msg,
-            toolTrace: [],
+            toolTrace: capturedTrace,
             provider: "gemini-partial",
             model: CONFIG.geminiModel,
             estimatedCostUsd: 0,
@@ -304,6 +358,7 @@ export class GenieAgent {
             pendingConfirmation: null,
           };
         }
+        capturedTrace = [];
         if (!CONFIG.openaiApiKey) {
           return this.runFallback(user, history, callbacks, startMs, err);
         }
@@ -320,7 +375,7 @@ export class GenieAgent {
           this.emitReplyChunked(msg, callbacks);
           return {
             reply: msg,
-            toolTrace: [],
+            toolTrace: capturedTrace,
             provider: "openai-compat-partial",
             model: CONFIG.openaiModel,
             estimatedCostUsd: 0,
@@ -409,8 +464,9 @@ export class GenieAgent {
 
       contents.push({ role: "model", parts });
       const responseParts: Array<Record<string, unknown>> = [];
+      const latestUserMessage = history[history.length - 1]?.content ?? "";
       for (const call of calls) {
-        const exec = this.executeTool(user, call.name, call.args ?? {}, callbacks);
+        const exec = this.executeTool(user, call.name, call.args ?? {}, callbacks, latestUserMessage);
         toolTrace.push(exec.trace);
         if (call.name === "preview_order" && exec.ok) {
           const preview = exec.data as {
@@ -527,6 +583,7 @@ export class GenieAgent {
       }
 
       messages.push(msg!);
+      const latestUserMessage = history[history.length - 1]?.content ?? "";
       for (const call of calls) {
         let parsedArgs: Record<string, unknown> = {};
         try {
@@ -534,7 +591,7 @@ export class GenieAgent {
         } catch {
           parsedArgs = {};
         }
-        const exec = this.executeTool(user, call.function.name, parsedArgs, callbacks);
+        const exec = this.executeTool(user, call.function.name, parsedArgs, callbacks, latestUserMessage);
         toolTrace.push(exec.trace);
         if (call.function.name === "preview_order" && exec.ok) {
           const preview = exec.data as {
