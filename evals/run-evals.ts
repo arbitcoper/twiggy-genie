@@ -151,10 +151,29 @@ async function runEvals() {
 
   const providerCounts: Record<string, number> = {};
   let nonEmptyCarts = 0;
+  let orderingTotal = 0;
+  let orderingPassed = 0;
+  let refusalTotal = 0;
+  let refusalPassed = 0;
+  let clarifyTotal = 0;
+  let clarifyPassed = 0;
+
   for (const d of details) {
+    const intent = intents.find((i) => i.id === d.id)!;
     const p = String(d.provider);
     providerCounts[p] = (providerCounts[p] ?? 0) + 1;
     if (Number(d.cartTotal) > 0) nonEmptyCarts++;
+
+    if (intent.expect.refuse_or_alternative) {
+      refusalTotal++;
+      if (d.ok) refusalPassed++;
+    } else if (intent.expect.asks_clarifying_question) {
+      clarifyTotal++;
+      if (d.ok) clarifyPassed++;
+    } else {
+      orderingTotal++;
+      if (d.ok) orderingPassed++;
+    }
   }
 
   const summary = {
@@ -162,6 +181,9 @@ async function runEvals() {
     passed,
     failed: intents.length - passed,
     taskSuccessRate: `${((passed / intents.length) * 100).toFixed(1)}%`,
+    orderingScore: `${orderingPassed}/${orderingTotal}`,
+    refusalScore: `${refusalPassed}/${refusalTotal}`,
+    clarifyScore: `${clarifyPassed}/${clarifyTotal}`,
     constraintViolations: violations,
     nonEmptyCarts,
     emptyCarts: intents.length - nonEmptyCarts,
