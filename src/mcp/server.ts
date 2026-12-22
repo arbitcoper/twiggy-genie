@@ -74,10 +74,11 @@ function errResult(err: unknown) {
     err instanceof CommerceError
       ? { ok: false, error: err.message, code: err.code, details: err.details ?? null }
       : { ok: false, error: err instanceof Error ? err.message : String(err), code: "INTERNAL_ERROR" };
+  // Omit structuredContent on errors so the official MCP SDK does not validate error
+  // payloads against the tool's success outputSchema (which would surface -32602).
   return {
     isError: true,
     content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
-    structuredContent: payload as Record<string, unknown>,
   };
 }
 
