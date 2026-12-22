@@ -486,23 +486,32 @@ export class GenieAgent {
     };
 
     const markPresented = (res: AgentRunResult): AgentRunResult => {
-      // If a high-value preview entered approvalStage >= 1 during this turn (and wasn't placed),
-      // guarantee the user-facing response ACTUALLY contains the payable amount and explicit
-      // second-confirmation action + card—even if the LLM replied only "Thanks for your response."
+      // If a high-value preview received an unambiguous approval during this turn (even if
+      // the LLM only called preview_order and did NOT call place_order), advance to stage 1
+      // as long as the preview was not superseded by a different address. Then guarantee the
+      // user-facing response ACTUALLY contains the payable amount and explicit
+      // second-confirmation action + card.
       if (priorPreviewId) {
         const conf = this.db.confirmations.get(priorPreviewId);
-        if (conf && !conf.used && conf.requiresSecondConfirmation && conf.approvalStage >= 1) {
-          if (!hasVisibleSecondConfirmPrompt(res.reply, conf.total)) {
-            const addendum = `\n\n⚠️ **Second confirmation required:** This high-value order is **₹${conf.total.toLocaleString("en-IN")}** (above ₹${CONFIG.highValueThreshold.toLocaleString("en-IN")}). Please confirm a second time to place the order.`;
-            res.reply = (res.reply.trim() + addendum).trim();
-            callbacks?.onToken?.(addendum);
+        if (conf && !conf.used && conf.requiresSecondConfirmation) {
+          if (conf.approvalStage < 1 && isUnambiguousApproval(latestText)) {
+            conf.approvalStage = 1;
+            conf.firstApprovalTurnKey = turnKey;
+            conf.secondPromptPresented = false;
           }
-          res.pendingConfirmation = {
-            confirmationId: conf.confirmationId,
-            secondConfirmationId: conf.secondConfirmationId,
-            requiresSecondConfirmation: true,
-            total: conf.total,
-          };
+          if (conf.approvalStage >= 1) {
+            if (!hasVisibleSecondConfirmPrompt(res.reply, conf.total)) {
+              const addendum = `\n\n⚠️ **Second confirmation required:** This high-value order is **₹${conf.total.toLocaleString("en-IN")}** (above ₹${CONFIG.highValueThreshold.toLocaleString("en-IN")}). Please confirm a second time to place the order.`;
+              res.reply = (res.reply.trim() + addendum).trim();
+              callbacks?.onToken?.(addendum);
+            }
+            res.pendingConfirmation = {
+              confirmationId: conf.confirmationId,
+              secondConfirmationId: conf.secondConfirmationId,
+              requiresSecondConfirmation: true,
+              total: conf.total,
+            };
+          }
         }
       }
 

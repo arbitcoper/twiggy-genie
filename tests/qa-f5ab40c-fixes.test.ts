@@ -321,3 +321,50 @@ test("Fix 3: official MCP SDK receives actionable isError payloads without -3260
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("Fix 2b: high-value 1st approval calling only preview_order still advances and prompts 2nd confirm", async () => {
+  const { db, agent, commerce, makeUser, sim } = setup();
+  const user = makeUser({ budget: 5000 });
+  commerce.addToCart(user, { dish_id: "D0001", quantity: 7 }); // ₹2,521
+  const p = commerce.previewOrder(user);
+  db.confirmations.get(p.confirmation_id)!.presented = true;
+
+  const firstHistory = [
+    { role: "user" as const, content: "preview" },
+    { role: "assistant" as const, content: "Ready for ₹2,521." },
+    { role: "user" as const, content: "yes" },
+  ];
+
+  // Turn 1: Gemini only calls preview_order (no place_order!) and omits "second" wording
+  const r1Mock = mockGemini([
+    [{ functionCall: { name: "preview_order", args: {} } }],
+    [{ text: "This order is ₹2,521." }],
+  ]);
+  try {
+    const r1 = await agent.run(user, firstHistory);
+    assert.equal(commerce.listOrders(user).orders.length, 0);
+    assert.equal(db.confirmations.get(p.confirmation_id)!.approvalStage, 1);
+    assert.equal(db.confirmations.get(p.confirmation_id)!.secondPromptPresented, true);
+    assert.match(r1.reply, /second/i);
+    assert.equal(r1.pendingConfirmation?.confirmationId, p.confirmation_id);
+  } finally {
+    r1Mock();
+  }
+
+  // Turn 2: separate "yes, confirm the order" places exactly 1 order
+  const r2Mock = mockGemini([
+    [{ functionCall: { name: "place_order", args: { confirmation_id: p.confirmation_id } } }],
+    [{ text: "Order placed!" }],
+  ]);
+  try {
+    await agent.run(user, [
+      ...firstHistory,
+      { role: "assistant", content: "Second confirmation required for ₹2,521." },
+      { role: "user", content: "yes, confirm the order" },
+    ]);
+    assert.equal(commerce.listOrders(user).orders.length, 1);
+  } finally {
+    r2Mock();
+    sim.stopAll();
+  }
+});
