@@ -71,10 +71,13 @@ export function findAllergenConflicts(
   if (dishName) {
     const lower = dishName.toLowerCase();
     const nameHints: Array<[string, RegExp]> = [
-      ["peanut", /\b(peanut|peanuts|groundnut)\b/],
+      ["peanut", /\b(peanut|peanuts|groundnut|groundnuts)\b/],
+      ["tree_nut", /\b(almond|almonds|cashew|cashews|walnut|walnuts|pistachio|tree[\s_-]?nuts?)\b/],
       ["shellfish", /\b(prawn|prawns|shrimp|crab|lobster|shellfish)\b/],
       ["egg", /\b(egg|eggs|omelette|omelet|anda)\b/],
-      ["dairy", /\b(paneer|cheese|butter|cream|malai|milk|curd|dahi|ghee|lassi|rabri|kulfi|kheer)\b/],
+      ["dairy", /\b(paneer|cheese|butter|cream|malai|milk|curd|dahi|ghee|lassi|rabri|kulfi|kheer|custard|lactose|dairy)\b/],
+      ["gluten", /\b(wheat|maida|gluten|naan|roti|paratha|noodle|noodles|pasta|bread)\b/],
+      ["soy", /\b(soy|soya|soybean|tofu)\b/],
     ];
     for (const [allergen, pattern] of nameHints) {
       if (userSet.has(allergen) && pattern.test(lower)) {
@@ -84,4 +87,61 @@ export function findAllergenConflicts(
   }
 
   return [...conflicts];
+}
+
+const KNOWN_ALLERGEN_CANONICAL = new Set([
+  "peanut",
+  "tree_nut",
+  "dairy",
+  "gluten",
+  "soy",
+  "egg",
+  "shellfish",
+]);
+
+/**
+ * Extract one-time allergen exclusions from natural language, e.g.:
+ * "without dairy", "no dairy or peanuts", "milk-free", "allergic to soy and shellfish".
+ */
+export function extractExcludedAllergens(text: string): string[] {
+  const found = new Set<string>();
+  const lower = text.toLowerCase();
+
+  // Pattern 1: "<allergen> free" / "<allergen>-free"
+  const freeMatches = lower.matchAll(/\b(tree[\s_-]?nuts?|peanuts?|groundnuts?|dairy|milk|lactose|gluten|wheat|soya?|soybeans?|eggs?|shellfish|prawns?|shrimp|nuts?)[\s-]+free\b/g);
+  for (const m of freeMatches) {
+    const canon = normalizeAllergen(m[1]);
+    if (KNOWN_ALLERGEN_CANONICAL.has(canon)) found.add(canon);
+  }
+
+  // Pattern 2: "no/without/avoid/exclude/skip/allergic to/free of <phrase containing allergens>"
+  const clauseRegex =
+    /\b(?:no|without|avoid|exclude|skip|free\s+of|allergic\s+to)\s+([a-z][a-z\s,_-]{0,55})/g;
+  let match: RegExpExecArray | null;
+  while ((match = clauseRegex.exec(lower)) !== null) {
+    // Split on conjunctions/punctuation and stop once we hit non-allergen filler words
+    const segment = match[1].split(/\b(?:please|under|below|max|within|in|for|that|from|at|on|and then|but)\b|\.|!/)[0] ?? "";
+    const parts = segment
+      .replace(/\b(?:and|or|any|all|the)\b/g, ",")
+      .split(/[,/]+/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+
+    for (const part of parts) {
+      // Check whole phrase first (e.g. "tree nuts") then individual words
+      const whole = normalizeAllergen(part);
+      if (KNOWN_ALLERGEN_CANONICAL.has(whole)) {
+        found.add(whole);
+        continue;
+      }
+      for (const word of part.split(/\s+/)) {
+        const w = normalizeAllergen(word);
+        if (KNOWN_ALLERGEN_CANONICAL.has(w)) {
+          found.add(w);
+        }
+      }
+    }
+  }
+
+  return [...found];
 }
