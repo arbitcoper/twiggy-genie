@@ -63,6 +63,8 @@ export interface PendingConfirmation {
   secondConfirmationId?: string | null;
   requiresSecondConfirmation: boolean;
   total: number;
+  approvalStage?: number;
+  secondConfirmationAckRequired?: boolean;
 }
 
 export interface ChatMsg {

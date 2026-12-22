@@ -90,6 +90,8 @@ export interface AgentRunResult {
     secondConfirmationId?: string | null;
     requiresSecondConfirmation: boolean;
     total: number;
+    approvalStage?: number;
+    secondConfirmationAckRequired?: boolean;
   } | null;
 }
 
@@ -503,6 +505,8 @@ export class GenieAgent {
               secondConfirmationId: conf.secondConfirmationId,
               requiresSecondConfirmation: true,
               total: conf.total,
+              approvalStage: conf.approvalStage,
+              secondConfirmationAckRequired: !conf.secondPromptPresented,
             };
           }
         }
@@ -512,13 +516,10 @@ export class GenieAgent {
         const conf = this.db.confirmations.get(res.pendingConfirmation.confirmationId);
         if (conf && !conf.used) {
           conf.presented = true;
-          if (
-            conf.requiresSecondConfirmation &&
-            conf.approvalStage >= 1 &&
-            hasVisibleSecondConfirmPrompt(res.reply, conf.total)
-          ) {
-            conf.secondPromptPresented = true;
-          }
+          // NOTE: Do NOT auto-mark conf.secondPromptPresented = true here!
+          // The client MUST acknowledge rendering the second-confirmation prompt via
+          // POST /api/orders/confirmations/:id/ack so dropped SSE connections never
+          // allow a later "yes" to place an order from an unseen prompt.
         }
       }
       return res;

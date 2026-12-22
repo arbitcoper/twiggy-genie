@@ -50,7 +50,13 @@ export function createChatRouter(
     res.setHeader("Connection", "keep-alive");
     res.flushHeaders?.();
 
+    let clientDisconnected = false;
+    req.on("close", () => {
+      if (!res.writableEnded) clientDisconnected = true;
+    });
+
     const send = (event: string, data: unknown) => {
+      if (clientDisconnected || res.writableEnded) return;
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
@@ -59,14 +65,18 @@ export function createChatRouter(
         onTool: (trace) => send("tool", trace),
         onToken: (chunk) => send("token", { text: chunk }),
       });
-      send("done", {
-        ...result,
-        cart: commerce.viewCart(user).cart,
-      });
+      if (!clientDisconnected) {
+        send("done", {
+          ...result,
+          cart: commerce.viewCart(user).cart,
+        });
+      }
     } catch (err) {
-      send("error", { error: err instanceof Error ? err.message : "Agent error" });
+      if (!clientDisconnected) {
+        send("error", { error: err instanceof Error ? err.message : "Agent error" });
+      }
     } finally {
-      res.end();
+      if (!res.writableEnded) res.end();
     }
   });
 

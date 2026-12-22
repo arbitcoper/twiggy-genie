@@ -257,6 +257,14 @@ export default function App() {
             return m;
           })
         );
+        if (payload.pendingConfirmation?.requiresSecondConfirmation && payload.pendingConfirmation.secondConfirmationAckRequired) {
+          void api
+            .ackSecondConfirmation(
+              payload.pendingConfirmation.confirmationId,
+              payload.pendingConfirmation.approvalStage ?? 1
+            )
+            .catch(() => {});
+        }
         setCart(payload.cart);
         if (orderPlacedInTurn) {
           void api.listOrders().then((r) => setOrders(r.orders));
@@ -276,6 +284,7 @@ export default function App() {
   async function handleConfirmOrder(conf: PendingConfirmation) {
     if (conf.requiresSecondConfirmation && !secondConfirmedIds[conf.confirmationId]) {
       setSecondConfirmedIds((prev) => ({ ...prev, [conf.confirmationId]: true }));
+      void api.ackSecondConfirmation(conf.confirmationId, conf.approvalStage ?? 1).catch(() => {});
       return;
     }
     try {

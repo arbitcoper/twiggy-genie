@@ -119,6 +119,15 @@ export function createCommerceRouter(
     }
   });
 
+  router.post("/orders/confirmations/:confirmationId/ack", auth, (req: AuthenticatedRequest, res) => {
+    try {
+      const stage = req.body?.approval_stage !== undefined ? Number(req.body.approval_stage) : 1;
+      res.json(commerce.ackSecondConfirmation(req.user!, String(req.params.confirmationId), stage));
+    } catch (err) {
+      handleError(err, res);
+    }
+  });
+
   router.post("/orders", auth, (req: AuthenticatedRequest, res) => {
     try {
       const { confirmation_id, second_confirmation_id, delivery_address } = req.body ?? {};

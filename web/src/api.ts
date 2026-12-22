@@ -69,6 +69,14 @@ export const api = {
       estimated_eta_minutes: number;
       delivery_address: string;
     }>("/api/orders/preview", { method: "POST", body: JSON.stringify({}) }),
+  ackSecondConfirmation: (confirmationId: string, approvalStage = 1) =>
+    apiFetch<{ ok: boolean; confirmation_id: string; approval_stage: number; second_prompt_presented: boolean }>(
+      `/api/orders/confirmations/${encodeURIComponent(confirmationId)}/ack`,
+      {
+        method: "POST",
+        body: JSON.stringify({ approval_stage: approvalStage }),
+      }
+    ),
   placeOrder: (confirmation_id: string, second_confirmation_id?: string | null) =>
     apiFetch<{ message: string; order: Order }>("/api/orders", {
       method: "POST",

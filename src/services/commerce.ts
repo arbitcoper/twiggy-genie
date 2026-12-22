@@ -591,6 +591,52 @@ export class CommerceService {
     };
   }
 
+  /**
+   * Client acknowledges that it actually rendered the second-confirmation prompt/card
+   * for this active high-value preview and approval stage. Idempotent for safe retries.
+   */
+  public ackSecondConfirmation(
+    user: UserProfile,
+    confirmationId: string,
+    approvalStage = 1
+  ) {
+    const conf = this.db.confirmations.get(confirmationId.trim());
+    if (!conf || conf.userId !== user.id) {
+      throw new CommerceError("Confirmation not found for this user.", 404, "INVALID_CONFIRMATION");
+    }
+    if (conf.used) {
+      throw new CommerceError(
+        "This confirmation has already been used or superseded by a newer preview.",
+        409,
+        "CONFIRMATION_USED"
+      );
+    }
+    if (Date.now() > conf.expiresAt) {
+      throw new CommerceError("This confirmation has expired.", 400, "CONFIRMATION_EXPIRED");
+    }
+    if (!conf.requiresSecondConfirmation) {
+      throw new CommerceError(
+        "This preview does not require a second confirmation.",
+        400,
+        "SECOND_CONFIRMATION_NOT_REQUIRED"
+      );
+    }
+    if (conf.approvalStage !== approvalStage) {
+      throw new CommerceError(
+        `Approval stage mismatch (expected ${conf.approvalStage}, got ${approvalStage}).`,
+        409,
+        "APPROVAL_STAGE_MISMATCH"
+      );
+    }
+    conf.secondPromptPresented = true;
+    return {
+      ok: true,
+      confirmation_id: conf.confirmationId,
+      approval_stage: conf.approvalStage,
+      second_prompt_presented: true,
+    };
+  }
+
   public placeOrder(
     user: UserProfile,
     input: {
