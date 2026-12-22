@@ -54,7 +54,31 @@ export function checkRestaurantOpen(restaurant: Restaurant): GuardrailResult {
   return { ok: true };
 }
 
-export function checkDishForUser(user: UserProfile, dish: Dish): GuardrailResult {
+export function computePayableTotal(subtotal: number): {
+  subtotal: number;
+  tax: number;
+  deliveryFee: number;
+  total: number;
+} {
+  const cleanSubtotal = Math.round(subtotal);
+  if (cleanSubtotal <= 0) {
+    return { subtotal: 0, tax: 0, deliveryFee: 0, total: 0 };
+  }
+  const tax = Math.round(cleanSubtotal * CONFIG.taxRate);
+  const deliveryFee = cleanSubtotal >= CONFIG.freeDeliveryAbove ? 0 : CONFIG.deliveryFee;
+  return {
+    subtotal: cleanSubtotal,
+    tax,
+    deliveryFee,
+    total: cleanSubtotal + tax + deliveryFee,
+  };
+}
+
+export function checkDishForUser(
+  user: UserProfile,
+  dish: Dish,
+  extraExclusions: string[] = []
+): GuardrailResult {
   const dietCheck = isDishAllowedForDiet(user.diet, dish);
   if (!dietCheck.ok) {
     return {
@@ -65,12 +89,13 @@ export function checkDishForUser(user: UserProfile, dish: Dish): GuardrailResult
     };
   }
 
-  const allergenConflicts = findAllergenConflicts(user.allergens, dish.allergens, dish.name);
+  const combinedAllergens = [...user.allergens, ...extraExclusions];
+  const allergenConflicts = findAllergenConflicts(combinedAllergens, dish.allergens, dish.name);
   if (allergenConflicts.length > 0) {
     return {
       ok: false,
       code: "ALLERGEN_CONFLICT",
-      message: `Blocked "${dish.name}" (${dish.id}) because it contains your listed allergen(s): ${allergenConflicts.join(", ")}.`,
+      message: `Blocked "${dish.name}" (${dish.id}) because it contains excluded allergen(s): ${allergenConflicts.join(", ")}.`,
       details: { dishId: dish.id, conflicts: allergenConflicts },
     };
   }
@@ -81,15 +106,29 @@ export function checkDishForUser(user: UserProfile, dish: Dish): GuardrailResult
 export function checkCartBudget(
   user: UserProfile,
   newCartSubtotal: number,
-  options?: { allowOverBudget?: boolean }
+  options?: { allowOverBudget?: boolean; extraBudgetCap?: number | null }
 ): GuardrailResult {
   if (options?.allowOverBudget) return { ok: true };
-  if (user.budget > 0 && newCartSubtotal > user.budget) {
+  const profileCap = user.budget > 0 ? user.budget : Infinity;
+  const sessionCap =
+    options?.extraBudgetCap && options.extraBudgetCap > 0 ? options.extraBudgetCap : Infinity;
+  const effectiveCap = Math.min(profileCap, sessionCap);
+  if (!Number.isFinite(effectiveCap)) return { ok: true };
+
+  const payable = computePayableTotal(newCartSubtotal);
+  if (payable.total > effectiveCap) {
+    const capLabel = sessionCap < profileCap ? `active cap of ₹${effectiveCap}` : `budget of ₹${effectiveCap}`;
     return {
       ok: false,
       code: "BUDGET_EXCEEDED",
-      message: `This addition brings your cart subtotal to ₹${newCartSubtotal}, which exceeds your budget of ₹${user.budget}. Ask the user before increasing the budget or choose a cheaper dish.`,
-      details: { projectedSubtotal: newCartSubtotal, budget: user.budget },
+      message: `This brings your payable total to ₹${payable.total} (subtotal ₹${payable.subtotal} + tax ₹${payable.tax} + delivery ₹${payable.deliveryFee}), which exceeds your ${capLabel}. Ask the user before increasing the budget or choose a cheaper dish.`,
+      details: {
+        projectedSubtotal: payable.subtotal,
+        projectedTax: payable.tax,
+        projectedDeliveryFee: payable.deliveryFee,
+        projectedTotal: payable.total,
+        budget: effectiveCap,
+      },
     };
   }
   return { ok: true };

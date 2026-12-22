@@ -154,19 +154,26 @@ export function createAuthRouter(db: DataStore): Router {
     }
 
     const user = req.user!;
-    if (parsed.data.name) user.name = parsed.data.name.trim();
-    if (parsed.data.diet) {
+    // Validate ALL fields into temporary variables BEFORE mutating user (atomic update)
+    const nextName = parsed.data.name ? parsed.data.name.trim() : user.name;
+    let nextDiet: UserProfile["diet"] = user.diet;
+    if (parsed.data.diet !== undefined) {
       try {
-        user.diet = normalizeDiet(parsed.data.diet);
+        nextDiet = normalizeDiet(parsed.data.diet);
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : "Invalid diet." });
         return;
       }
     }
-    if (parsed.data.allergens !== undefined) {
-      user.allergens = normalizeAllergens(parsed.data.allergens);
-    }
-    if (parsed.data.city) {
+
+    const nextAllergens =
+      parsed.data.allergens !== undefined ? normalizeAllergens(parsed.data.allergens) : user.allergens;
+
+    let nextCity = user.city;
+    let nextLat = user.lat;
+    let nextLng = user.lng;
+    let nextAddress = user.address;
+    if (parsed.data.city !== undefined) {
       if (!isSupportedCity(parsed.data.city)) {
         res.status(400).json({
           error: `Unsupported city "${parsed.data.city}". Supported cities: ${SUPPORTED_CITIES.join(", ")}.`,
@@ -174,20 +181,31 @@ export function createAuthRouter(db: DataStore): Router {
         return;
       }
       const cityInfo = getCityInfo(parsed.data.city);
-      user.city = cityInfo.name;
-      user.lat = cityInfo.lat;
-      user.lng = cityInfo.lng;
-      if (!parsed.data.address) user.address = cityInfo.defaultAddress;
+      nextCity = cityInfo.name;
+      nextLat = cityInfo.lat;
+      nextLng = cityInfo.lng;
+      if (parsed.data.address === undefined) {
+        nextAddress = cityInfo.defaultAddress;
+      }
     }
-    if (parsed.data.address) {
-      user.address = parsed.data.address.trim();
-      const coords = resolveAddressCoordinates(user.city, user.address);
-      user.lat = coords.lat;
-      user.lng = coords.lng;
+    if (parsed.data.address !== undefined) {
+      nextAddress = parsed.data.address.trim();
+      const coords = resolveAddressCoordinates(nextCity, nextAddress);
+      nextLat = coords.lat;
+      nextLng = coords.lng;
     }
-    if (parsed.data.budget !== undefined) {
-      user.budget = parsed.data.budget;
-    }
+
+    const nextBudget = parsed.data.budget !== undefined ? parsed.data.budget : user.budget;
+
+    // Commit validated changes atomically
+    user.name = nextName;
+    user.diet = nextDiet;
+    user.allergens = nextAllergens;
+    user.city = nextCity;
+    user.lat = nextLat;
+    user.lng = nextLng;
+    user.address = nextAddress;
+    user.budget = nextBudget;
 
     // Invalidate existing pending confirmations when diet, allergens, budget, city, or address changes
     if (

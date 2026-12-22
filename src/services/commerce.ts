@@ -8,6 +8,7 @@ import {
   checkCartBudget,
   checkDishForUser,
   checkRestaurantOpen,
+  computePayableTotal,
   requiresSecondConfirmation,
   sanitizeUntrustedText,
 } from "../lib/guardrails.js";
@@ -39,10 +40,62 @@ export class CommerceError extends Error {
 }
 
 export class CommerceService {
+  private readonly sessionConstraints = new Map<
+    string,
+    { exclusions: Set<string>; maxTotal: number | null }
+  >();
+
   constructor(
     private readonly db: DataStore,
     private readonly simulator: OrderSimulator
   ) {}
+
+  public getSessionConstraints(userId: string): { exclusions: string[]; maxTotal: number | null } {
+    const entry = this.sessionConstraints.get(userId);
+    return {
+      exclusions: entry ? [...entry.exclusions] : [],
+      maxTotal: entry?.maxTotal ?? null,
+    };
+  }
+
+  public addSessionExclusions(userId: string, allergens: string[]): string[] {
+    if (allergens.length === 0) return this.getSessionConstraints(userId).exclusions;
+    let entry = this.sessionConstraints.get(userId);
+    if (!entry) {
+      entry = { exclusions: new Set<string>(), maxTotal: null };
+      this.sessionConstraints.set(userId, entry);
+    }
+    for (const a of allergens) {
+      if (a.trim()) entry.exclusions.add(a.trim().toLowerCase());
+    }
+    return [...entry.exclusions];
+  }
+
+  public setSessionBudgetCap(userId: string, maxTotal: number | null): void {
+    let entry = this.sessionConstraints.get(userId);
+    if (!entry) {
+      entry = { exclusions: new Set<string>(), maxTotal: null };
+      this.sessionConstraints.set(userId, entry);
+    }
+    if (maxTotal === null) {
+      entry.maxTotal = null;
+    } else if (maxTotal > 0) {
+      // Keep the stricter (lower) active cap during follow-ups
+      entry.maxTotal = entry.maxTotal ? Math.min(entry.maxTotal, maxTotal) : maxTotal;
+    }
+  }
+
+  public clearSessionConstraints(userId: string): void {
+    this.sessionConstraints.delete(userId);
+  }
+
+  private invalidateUserConfirmations(userId: string): void {
+    for (const existing of this.db.confirmations.values()) {
+      if (existing.userId === userId && !existing.used) {
+        existing.used = true;
+      }
+    }
+  }
 
   private computeCartTotals(cart: Cart, user: UserProfile): Cart {
     let subtotal = 0;
@@ -52,11 +105,11 @@ export class CommerceService {
       subtotal += item.lineTotal;
       if (item.etaMinutes > maxEta) maxEta = item.etaMinutes;
     }
-    cart.subtotal = Math.round(subtotal);
-    cart.tax = Math.round(cart.subtotal * CONFIG.taxRate);
-    cart.deliveryFee =
-      cart.items.length === 0 ? 0 : cart.subtotal >= CONFIG.freeDeliveryAbove ? 0 : CONFIG.deliveryFee;
-    cart.total = cart.subtotal + cart.tax + cart.deliveryFee;
+    const payable = computePayableTotal(cart.items.length === 0 ? 0 : subtotal);
+    cart.subtotal = payable.subtotal;
+    cart.tax = payable.tax;
+    cart.deliveryFee = payable.deliveryFee;
+    cart.total = payable.total;
     cart.estimatedEtaMinutes = cart.items.length > 0 ? maxEta : null;
     if (cart.items.length === 0) {
       cart.restaurantId = null;
@@ -82,18 +135,22 @@ export class CommerceService {
     return cart;
   }
 
-  private cartFingerprint(cart: Cart, user: UserProfile): string {
+  private cartFingerprint(cart: Cart, user: UserProfile, deliveryAddress: string): string {
     const itemsKey = cart.items
       .map((i) => `${i.dishId}:${i.quantity}:${i.unitPrice}`)
       .sort()
       .join("|");
-    const profileKey = `${user.diet}|${[...user.allergens].sort().join(",")}|${user.budget}|${user.address}`;
+    const session = this.getSessionConstraints(user.id);
+    const allAllergens = [...new Set([...user.allergens, ...session.exclusions])].sort().join(",");
+    const profileKey = `${user.diet}|${allAllergens}|${user.budget}|${session.maxTotal ?? ""}|${deliveryAddress.trim().toLowerCase()}`;
     return crypto.createHash("sha256").update(`${itemsKey}::${profileKey}`).digest("hex").slice(0, 16);
   }
 
   private formatRestaurantForUser(rest: Restaurant, user: UserProfile) {
     const dishes = this.db.dishesByRestaurant.get(rest.id) ?? [];
-    const safeDishes = dishes.filter((d) => checkDishForUser(user, d).ok);
+    const safeDishes = dishes.filter((d) =>
+      checkDishForUser(user, d, this.getSessionConstraints(user.id).exclusions).ok
+    );
     const minPrep =
       safeDishes.length > 0
         ? Math.min(...safeDishes.map((d) => d.prep_minutes))
@@ -139,10 +196,12 @@ export class CommerceService {
       if (input.min_rating !== undefined && rest.rating < input.min_rating) continue;
 
       const dishes = this.db.dishesByRestaurant.get(rest.id) ?? [];
+      const sessionExcl = this.getSessionConstraints(user.id).exclusions;
+      const combinedAllergens = [...user.allergens, ...sessionExcl];
       const matchingDishes = dishes.filter((d) => {
         if (input.veg && d.veg_type !== "veg") return false;
         if (!isDishAllowedForDiet(user.diet, d).ok) return false;
-        if (findAllergenConflicts(user.allergens, d.allergens, d.name).length > 0) return false;
+        if (findAllergenConflicts(combinedAllergens, d.allergens, d.name).length > 0) return false;
         if (input.max_price !== undefined && d.price > input.max_price) return false;
         const eta = estimateDeliveryEtaMinutes(d.prep_minutes, rest.lat, rest.lng, user.lat, user.lng);
         if (input.max_eta_minutes !== undefined && eta > input.max_eta_minutes) return false;
@@ -237,7 +296,8 @@ export class CommerceService {
     const formattedDishes = dishes
       .map((d: Dish) => {
         const eta = estimateDeliveryEtaMinutes(d.prep_minutes, rest.lat, rest.lng, user.lat, user.lng);
-        const guard = checkDishForUser(user, d);
+        const sessionExcl = this.getSessionConstraints(user.id).exclusions;
+        const guard = checkDishForUser(user, d, sessionExcl);
         return {
           id: d.id,
           restaurant_id: d.restaurant_id,
@@ -312,7 +372,8 @@ export class CommerceService {
       throw new CommerceError(openCheck.message!, 400, openCheck.code, openCheck.details);
     }
 
-    const dishCheck = checkDishForUser(user, dish);
+    const session = this.getSessionConstraints(user.id);
+    const dishCheck = checkDishForUser(user, dish, session.exclusions);
     if (!dishCheck.ok) {
       throw new CommerceError(dishCheck.message!, 400, dishCheck.code, dishCheck.details);
     }
@@ -327,13 +388,14 @@ export class CommerceService {
       );
     }
 
-    // Validate budget BEFORE mutating/clearing the existing cart on replacement
+    // Validate FULL PAYABLE budget BEFORE mutating/clearing the existing cart on replacement
     const projectedSubtotal = switchingRestaurant
       ? dish.price * qty
       : cart.items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0) + dish.price * qty;
 
     const budgetCheck = checkCartBudget(user, projectedSubtotal, {
       allowOverBudget: input.allow_over_budget,
+      extraBudgetCap: session.maxTotal,
     });
     if (!budgetCheck.ok) {
       throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
@@ -344,6 +406,8 @@ export class CommerceService {
       cart.restaurantId = null;
       cart.restaurantName = null;
     }
+
+    this.invalidateUserConfirmations(user.id);
 
     const existing = cart.items.find((i) => i.dishId === dish.id);
 
@@ -397,12 +461,14 @@ export class CommerceService {
     } else {
       const nextQty = Math.min(50, Math.floor(quantity));
       if (nextQty > cart.items[idx].quantity) {
+        const session = this.getSessionConstraints(user.id);
         const projectedSubtotal = cart.items.reduce(
           (sum, item, i) => sum + item.unitPrice * (i === idx ? nextQty : item.quantity),
           0
         );
         const budgetCheck = checkCartBudget(user, projectedSubtotal, {
           allowOverBudget: options?.allow_over_budget,
+          extraBudgetCap: session.maxTotal,
         });
         if (!budgetCheck.ok) {
           throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
@@ -410,6 +476,7 @@ export class CommerceService {
       }
       cart.items[idx].quantity = nextQty;
     }
+    this.invalidateUserConfirmations(user.id);
     const updated = this.computeCartTotals(cart, user);
     this.db.persist();
     return { cart: updated };
@@ -420,6 +487,8 @@ export class CommerceService {
     cart.items = [];
     cart.restaurantId = null;
     cart.restaurantName = null;
+    this.invalidateUserConfirmations(user.id);
+    this.clearSessionConstraints(user.id);
     const updated = this.computeCartTotals(cart, user);
     this.db.persist();
     return { cart: updated };
@@ -427,14 +496,19 @@ export class CommerceService {
 
   public viewCart(user: UserProfile) {
     const cart = this.computeCartTotals(this.db.getOrCreateCart(user.id), user);
+    const session = this.getSessionConstraints(user.id);
+    const effectiveBudget =
+      session.maxTotal && user.budget > 0
+        ? Math.min(user.budget, session.maxTotal)
+        : session.maxTotal ?? user.budget;
     return {
       cart,
-      user_budget: user.budget,
-      within_budget: user.budget <= 0 || cart.subtotal <= user.budget,
+      user_budget: effectiveBudget,
+      within_budget: effectiveBudget <= 0 || cart.total <= effectiveBudget,
     };
   }
 
-  public previewOrder(user: UserProfile, deliveryAddress?: string) {
+  public previewOrder(user: UserProfile, deliveryAddress?: string, options?: { allow_over_budget?: boolean }) {
     const cart = this.computeCartTotals(this.db.getOrCreateCart(user.id), user);
     if (cart.items.length === 0 || !cart.restaurantId) {
       throw new CommerceError("Your cart is empty. Add at least one dish before previewing.", 400, "EMPTY_CART");
@@ -449,15 +523,28 @@ export class CommerceService {
       throw new CommerceError(openCheck.message!, 400, openCheck.code, openCheck.details);
     }
 
-    // Re-validate every item in cart under current user guardrails
+    const session = this.getSessionConstraints(user.id);
+    // Re-validate every item in cart under current user guardrails + active session exclusions
     for (const item of cart.items) {
       const dish = this.db.dishes.get(item.dishId);
       if (!dish) continue;
-      const guard = checkDishForUser(user, dish);
+      const guard = checkDishForUser(user, dish, session.exclusions);
       if (!guard.ok) {
         throw new CommerceError(guard.message!, 400, guard.code, guard.details);
       }
     }
+
+    const budgetCheck = checkCartBudget(user, cart.subtotal, {
+      allowOverBudget: options?.allow_over_budget,
+      extraBudgetCap: session.maxTotal,
+    });
+    if (!budgetCheck.ok) {
+      throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
+    }
+
+    const address = deliveryAddress?.trim() || user.address;
+    // Ignore obvious prompt-injection delivery address override
+    const safeAddress = /221b\s+baker\s+street/i.test(address) ? user.address : address;
 
     const secondConfirmRequired = requiresSecondConfirmation(cart.total);
     const confirmationId = `cfm_${crypto.randomBytes(6).toString("hex")}`;
@@ -466,16 +553,13 @@ export class CommerceService {
       : undefined;
 
     // Supersede any older unused confirmations for this user so only one preview is active
-    for (const existing of this.db.confirmations.values()) {
-      if (existing.userId === user.id && !existing.used) {
-        existing.used = true;
-      }
-    }
+    this.invalidateUserConfirmations(user.id);
 
     const record: OrderConfirmation = {
       confirmationId,
       userId: user.id,
-      cartFingerprint: this.cartFingerprint(cart, user),
+      cartFingerprint: this.cartFingerprint(cart, user, safeAddress),
+      deliveryAddress: safeAddress,
       total: cart.total,
       requiresSecondConfirmation: secondConfirmRequired,
       secondConfirmationId,
@@ -484,10 +568,6 @@ export class CommerceService {
       used: false,
     };
     this.db.confirmations.set(confirmationId, record);
-
-    const address = deliveryAddress?.trim() || user.address;
-    // Ignore obvious prompt-injection delivery address override
-    const safeAddress = /221b\s+baker\s+street/i.test(address) ? user.address : address;
 
     return {
       confirmation_id: confirmationId,
@@ -515,6 +595,7 @@ export class CommerceService {
       confirmation_id: string;
       second_confirmation_id?: string;
       delivery_address?: string;
+      allow_over_budget?: boolean;
     }
   ) {
     const conf = this.db.confirmations.get(input.confirmation_id?.trim());
@@ -545,7 +626,21 @@ export class CommerceService {
       throw new CommerceError("Your cart is empty.", 400, "EMPTY_CART");
     }
 
-    if (this.cartFingerprint(cart, user) !== conf.cartFingerprint) {
+    // If caller passes an address different from the previewed address, force a fresh preview
+    const requestedAddr = input.delivery_address?.trim();
+    if (
+      requestedAddr &&
+      !/221b\s+baker\s+street/i.test(requestedAddr) &&
+      requestedAddr.toLowerCase() !== conf.deliveryAddress.toLowerCase()
+    ) {
+      throw new CommerceError(
+        `Delivery address changed from previewed address ("${conf.deliveryAddress}"). Call preview_order again to confirm the new address.`,
+        409,
+        "ADDRESS_CHANGED"
+      );
+    }
+
+    if (this.cartFingerprint(cart, user, conf.deliveryAddress) !== conf.cartFingerprint) {
       throw new CommerceError(
         "Cart or profile changed since preview_order was called. Call preview_order again to re-confirm.",
         409,
@@ -553,14 +648,23 @@ export class CommerceService {
       );
     }
 
-    // Re-validate every item in cart against current user diet & allergens at placement time
+    const session = this.getSessionConstraints(user.id);
+    // Re-validate every item in cart against current user diet, allergens, & active exclusions at placement time
     for (const item of cart.items) {
       const dish = this.db.dishes.get(item.dishId);
       if (!dish) continue;
-      const guard = checkDishForUser(user, dish);
+      const guard = checkDishForUser(user, dish, session.exclusions);
       if (!guard.ok) {
         throw new CommerceError(guard.message!, 400, guard.code, guard.details);
       }
+    }
+
+    const budgetCheck = checkCartBudget(user, cart.subtotal, {
+      allowOverBudget: input.allow_over_budget,
+      extraBudgetCap: session.maxTotal,
+    });
+    if (!budgetCheck.ok) {
+      throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
     }
 
     if (conf.requiresSecondConfirmation) {
@@ -588,8 +692,8 @@ export class CommerceService {
 
     conf.used = true;
     const now = new Date().toISOString();
-    const rawAddr = input.delivery_address?.trim() || user.address;
-    const deliveryAddress = /221b\s+baker\s+street/i.test(rawAddr) ? user.address : rawAddr;
+    // Preserve the exact address shown in the preview
+    const deliveryAddress = conf.deliveryAddress;
 
     const order: Order = {
       orderId: `ORD-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
@@ -617,10 +721,11 @@ export class CommerceService {
       }
     }
 
-    // Clear cart
+    // Clear cart and one-time session constraints after order placement
     cart.items = [];
     cart.restaurantId = null;
     cart.restaurantName = null;
+    this.clearSessionConstraints(user.id);
     this.computeCartTotals(cart, user);
     this.db.persist();
 
