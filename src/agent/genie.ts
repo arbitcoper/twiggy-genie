@@ -892,6 +892,35 @@ export class GenieAgent {
       return finish(`Here's your cart:\n${lines}\n\nTotal: **₹${cart.total}**. Would you like to preview and place the order?`);
     }
 
+    // 2a. Preview-only request for existing cart (never search/add food or place order!)
+    if (/\b(order\s+preview|preview\s+(my\s+|the\s+)?(?:existing\s+)?(?:order|cart)|show\s+(?:me\s+)?(?:the\s+)?preview)\b/i.test(lower)) {
+      const prevExec = this.executeTool(user, "preview_order", {}, callbacks, latest);
+      toolTrace.push(prevExec.trace);
+      if (!prevExec.ok) return finish((prevExec.data as { error: string }).error);
+      const p = prevExec.data as {
+        confirmation_id: string;
+        second_confirmation_id: string | null;
+        requires_second_confirmation: boolean;
+        total: number;
+        estimated_eta_minutes: number;
+        delivery_address: string;
+        items: Array<{ quantity: number; dishName: string; lineTotal: number }>;
+      };
+      pendingConfirmation = {
+        confirmationId: p.confirmation_id,
+        secondConfirmationId: p.second_confirmation_id,
+        requiresSecondConfirmation: p.requires_second_confirmation,
+        total: p.total,
+      };
+      const lines = p.items.map((i) => `- ${i.quantity}x ${i.dishName} (₹${i.lineTotal})`).join("\n");
+      const secondNote = p.requires_second_confirmation
+        ? `\n\n⚠️ This order is above ₹${CONFIG.highValueThreshold}, so two separate confirmations will be required before placing it.`
+        : "";
+      return finish(
+        `Here's your order preview:\n${lines}\n\n- Payable total: **₹${p.total}** (incl. tax & delivery)\n- Delivering to: **${p.delivery_address}** (ETA ~${p.estimated_eta_minutes} min)\n- Confirmation ID: \`${p.confirmation_id}\`${secondNote}\n\nI haven't placed the order yet. Would you like to confirm?`
+      );
+    }
+
     // 2b. Answer ETA / question about active cart/preview WITHOUT placing an order
     if (latest.includes("?") && /\b(eta|delivery\s+time|how\s+long|when\s+will|arrive)\b/i.test(lower)) {
       const exec = this.executeTool(user, "view_cart", {}, callbacks, latest);
