@@ -213,7 +213,18 @@ export class CommerceService {
       safe_only?: boolean;
     }
   ) {
-    const rest = this.db.restaurants.get(restaurantId.trim().toUpperCase());
+    const rawKey = restaurantId.trim();
+    let rest = this.db.restaurants.get(rawKey.toUpperCase());
+    if (!rest) {
+      // Allow slugified or human-readable restaurant names (e.g. "urban_junction_109")
+      const normalized = rawKey.toLowerCase().replace(/[\s_-]+/g, " ");
+      for (const candidate of this.db.restaurants.values()) {
+        if (candidate.name.toLowerCase().replace(/[\s_-]+/g, " ") === normalized) {
+          rest = candidate;
+          break;
+        }
+      }
+    }
     if (!rest) {
       throw new CommerceError(`Restaurant "${restaurantId}" not found.`, 404, "RESTAURANT_NOT_FOUND");
     }

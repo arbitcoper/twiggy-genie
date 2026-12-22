@@ -274,10 +274,12 @@ export class GenieAgent {
     const startMs = Date.now();
     const systemPrompt = buildSystemPrompt(user, this.getPastDishNames(user));
 
+    // Track live provider failures for debugging
     if (CONFIG.geminiApiKey) {
       try {
         return await this.runWithGemini(user, systemPrompt, history, callbacks, startMs);
       } catch (err) {
+        console.warn("[GenieAgent] Gemini failed, falling back:", err instanceof Error ? err.message : err);
         if (!CONFIG.openaiApiKey) {
           return this.runFallback(user, history, callbacks, startMs, err);
         }
@@ -288,6 +290,7 @@ export class GenieAgent {
       try {
         return await this.runWithOpenAiCompat(user, systemPrompt, history, callbacks, startMs);
       } catch (err) {
+        console.warn("[GenieAgent] OpenAI-compat failed, falling back:", err instanceof Error ? err.message : err);
         return this.runFallback(user, history, callbacks, startMs, err);
       }
     }
@@ -325,6 +328,7 @@ export class GenieAgent {
       const response = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(15_000),
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents,
@@ -446,6 +450,7 @@ export class GenieAgent {
           "Content-Type": "application/json",
           Authorization: `Bearer ${CONFIG.openaiApiKey}`,
         },
+        signal: AbortSignal.timeout(15_000),
         body: JSON.stringify({
           model: CONFIG.openaiModel,
           messages,

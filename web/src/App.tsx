@@ -27,15 +27,25 @@ const QUICK_PROMPTS = [
 ];
 
 function renderInlineMarkdown(text: string) {
-  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-  return tokens.map((tok, i) => {
-    if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
-      return <strong key={i}>{tok.slice(2, -2)}</strong>;
-    }
-    if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
-      return <code key={i}>{tok.slice(1, -1)}</code>;
-    }
-    return tok;
+  return text.split("\n").map((line, lineIdx) => {
+    const bulletMatch = line.match(/^\s*[-*]\s+(.*)$/);
+    const content = bulletMatch ? bulletMatch[1] : line;
+    const tokens = content.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+    const rendered = tokens.map((tok, i) => {
+      if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
+        return <strong key={i}>{tok.slice(2, -2)}</strong>;
+      }
+      if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
+        return <code key={i}>{tok.slice(1, -1)}</code>;
+      }
+      return tok;
+    });
+    return (
+      <div key={lineIdx} style={bulletMatch ? { paddingLeft: 12 } : undefined}>
+        {bulletMatch ? "• " : null}
+        {rendered.length > 0 && !(rendered.length === 1 && rendered[0] === "") ? rendered : "\u00A0"}
+      </div>
+    );
   });
 }
 

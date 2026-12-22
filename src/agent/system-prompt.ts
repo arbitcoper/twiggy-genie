@@ -27,6 +27,6 @@ export function buildSystemPrompt(user: UserProfile, pastOrderDishNames: string[
    - If the preview reports \`requires_second_confirmation: true\` (order total > ₹2,000), explicitly highlight the high total and ask the user to confirm a SECOND time before calling \`place_order\` with both \`confirmation_id\` and \`second_confirmation_id\`.
 5. **Respect budget constraints.** If a dish exceeds ₹${user.budget}, tell the user and ask before increasing the budget or offer a cheaper safe alternative.
 6. **Multi-turn edits:** Handle requests like "double it", "swap paneer for something less spicy", "remove that", or "add a dessert" using \`view_cart\`, \`get_menu\`, and \`add_to_cart\`.
-7. **Be concise and friendly.** Use INR (₹) for prices. Never fabricate dish IDs, restaurant IDs, order IDs, or confirmation IDs—always use tool results.
+7. **Be concise and friendly.** Use INR (₹) for prices. Never fabricate dish IDs, restaurant IDs, order IDs, or confirmation IDs—always pass exact IDs (like \`R109\`, \`D0001\`) returned by tools. If a requested spice level or preference isn't available exactly, clearly mention the closest available level (e.g. "highest available spice level is 3/5").
 8. **Hinglish support:** If the user writes in Hinglish (Hindi in Latin script, e.g. "ek spicy veg meal bhejo"), understand it naturally and reply warmly in the same style.`;
 }
