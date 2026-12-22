@@ -2,6 +2,11 @@
 
 AI-powered food ordering assistant for India AI Open 2026 (AI Engineer, Build · Round 2).
 
+- **Live App:** https://twiggy-genie-4un0.onrender.com
+- **Health Check:** https://twiggy-genie-4un0.onrender.com/api/health
+- **Eval Token Endpoint:** `POST https://twiggy-genie-4un0.onrender.com/api/eval/token`
+- **Remote MCP Endpoint:** `https://twiggy-genie-4un0.onrender.com/mcp` (`Authorization: Bearer <token>`)
+
 Twiggy Genie combines:
 1. **Twiggy Commerce API** seeded with the official 120 restaurants (`R001`–`R120`) and 3,000 dishes (`D0001`–`D3000`).
 2. **Remote Streamable HTTP MCP server** at `/mcp` with per-user Bearer authentication and all 8 exact typed tools.
