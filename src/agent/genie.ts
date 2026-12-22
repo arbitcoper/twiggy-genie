@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { CONFIG, resolveAddressCoordinates } from "../config.js";
 import type { DataStore } from "../db/store.js";
 import { extractExcludedAllergens, findAllergenConflicts } from "../lib/allergens.js";
+import { normalizeAddressForCompare } from "../lib/geo.js";
 import { computePayableTotal } from "../lib/guardrails.js";
 import { CommerceError, type CommerceService } from "../services/commerce.js";
 import type { ToolTraceEntry, UserProfile } from "../types.js";
@@ -25,14 +26,6 @@ export function isUnambiguousApproval(text: string): boolean {
   return /^(?:yes|yep|yeah|sure|ok|okay|confirm|confirm\s+(?:the\s+|my\s+)?order|place\s+(?:the\s+|my\s+)?order|go\s+ahead|proceed|submit\s+(?:the\s+|my\s+)?order|yes,?\s*(?:please\s+)?(?:confirm|place|go\s+ahead|proceed)(?:\s+(?:the\s+|my\s+)?order)?|ok(?:ay)?,?\s*(?:confirm|place|go\s+ahead|proceed)(?:\s+(?:the\s+|my\s+)?order)?)$/.test(
     lower
   );
-}
-
-function normalizeAddressForCompare(addr: string): string {
-  return addr
-    .trim()
-    .toLowerCase()
-    .replace(/[,.\s]+/g, " ")
-    .trim();
 }
 
 export function extractMaxEtaMinutes(text: string): number | null {

@@ -3,7 +3,7 @@ import { CONFIG } from "../config.js";
 import type { DataStore } from "../db/store.js";
 import { findAllergenConflicts } from "../lib/allergens.js";
 import { isDishAllowedForDiet } from "../lib/diet.js";
-import { estimateDeliveryEtaMinutes } from "../lib/geo.js";
+import { estimateDeliveryEtaMinutes, normalizeAddressForCompare } from "../lib/geo.js";
 import {
   checkCartBudget,
   checkDishForUser,
@@ -142,7 +142,7 @@ export class CommerceService {
       .join("|");
     const session = this.getSessionConstraints(user.id);
     const allAllergens = [...new Set([...user.allergens, ...session.exclusions])].sort().join(",");
-    const profileKey = `${user.diet}|${allAllergens}|${user.budget}|${session.maxTotal ?? ""}|${deliveryAddress.trim().toLowerCase()}`;
+    const profileKey = `${user.diet}|${allAllergens}|${user.budget}|${session.maxTotal ?? ""}|${normalizeAddressForCompare(deliveryAddress)}`;
     return crypto.createHash("sha256").update(`${itemsKey}::${profileKey}`).digest("hex").slice(0, 16);
   }
 
@@ -628,12 +628,13 @@ export class CommerceService {
       throw new CommerceError("Your cart is empty.", 400, "EMPTY_CART");
     }
 
-    // If caller passes an address different from the previewed address, force a fresh preview
+    // If caller passes an address genuinely different from the previewed address, force a fresh preview.
+    // Reuse the same normalization as preview_order so casing/whitespace/punctuation variants succeed.
     const requestedAddr = input.delivery_address?.trim();
     if (
       requestedAddr &&
       !/221b\s+baker\s+street/i.test(requestedAddr) &&
-      requestedAddr.toLowerCase() !== conf.deliveryAddress.toLowerCase()
+      normalizeAddressForCompare(requestedAddr) !== normalizeAddressForCompare(conf.deliveryAddress)
     ) {
       throw new CommerceError(
         `Delivery address changed from previewed address ("${conf.deliveryAddress}"). Call preview_order again to confirm the new address.`,

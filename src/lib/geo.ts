@@ -37,3 +37,16 @@ export function estimateDeliveryEtaMinutes(
 ): number {
   return Math.round(prepMinutes + estimateTravelMinutes(restLat, restLng, userLat, userLng));
 }
+
+/**
+ * Normalize addresses for equivalence comparison across preview reuse and placement.
+ * Handles casing, repeated whitespace, and comma/period punctuation while preserving
+ * meaningful components like locality names and flat/door numbers.
+ */
+export function normalizeAddressForCompare(addr: string): string {
+  return addr
+    .trim()
+    .toLowerCase()
+    .replace(/[,.\s]+/g, " ")
+    .trim();
+}
