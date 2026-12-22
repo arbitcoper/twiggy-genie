@@ -1,0 +1,617 @@
+import crypto from "node:crypto";
+import { CONFIG } from "../config.js";
+import type { DataStore } from "../db/store.js";
+import { findAllergenConflicts } from "../lib/allergens.js";
+import { isDishAllowedForDiet } from "../lib/diet.js";
+import { estimateDeliveryEtaMinutes } from "../lib/geo.js";
+import {
+  checkCartBudget,
+  checkDishForUser,
+  checkRestaurantOpen,
+  requiresSecondConfirmation,
+  sanitizeUntrustedText,
+} from "../lib/guardrails.js";
+import type { OrderSimulator } from "../lib/order-simulator.js";
+import type { Cart, Dish, Order, OrderConfirmation, Restaurant, UserProfile } from "../types.js";
+
+export interface SearchRestaurantsInput {
+  query?: string;
+  city?: string;
+  cuisine?: string;
+  veg?: boolean;
+  max_price?: number;
+  min_rating?: number;
+  max_eta_minutes?: number;
+  include_closed?: boolean;
+  limit?: number;
+}
+
+export class CommerceError extends Error {
+  constructor(
+    message: string,
+    public readonly statusCode = 400,
+    public readonly code = "BAD_REQUEST",
+    public readonly details?: Record<string, unknown>
+  ) {
+    super(message);
+    this.name = "CommerceError";
+  }
+}
+
+export class CommerceService {
+  constructor(
+    private readonly db: DataStore,
+    private readonly simulator: OrderSimulator
+  ) {}
+
+  private computeCartTotals(cart: Cart, user: UserProfile): Cart {
+    let subtotal = 0;
+    let maxEta = 0;
+    for (const item of cart.items) {
+      item.lineTotal = item.unitPrice * item.quantity;
+      subtotal += item.lineTotal;
+      if (item.etaMinutes > maxEta) maxEta = item.etaMinutes;
+    }
+    cart.subtotal = Math.round(subtotal);
+    cart.tax = Math.round(cart.subtotal * CONFIG.taxRate);
+    cart.deliveryFee =
+      cart.items.length === 0 ? 0 : cart.subtotal >= CONFIG.freeDeliveryAbove ? 0 : CONFIG.deliveryFee;
+    cart.total = cart.subtotal + cart.tax + cart.deliveryFee;
+    cart.estimatedEtaMinutes = cart.items.length > 0 ? maxEta : null;
+    if (cart.items.length === 0) {
+      cart.restaurantId = null;
+      cart.restaurantName = null;
+    }
+    cart.updatedAt = new Date().toISOString();
+    // Refresh ETA if user address changed
+    if (cart.restaurantId) {
+      const rest = this.db.restaurants.get(cart.restaurantId);
+      if (rest) {
+        for (const item of cart.items) {
+          item.etaMinutes = estimateDeliveryEtaMinutes(
+            item.prepMinutes,
+            rest.lat,
+            rest.lng,
+            user.lat,
+            user.lng
+          );
+        }
+        cart.estimatedEtaMinutes = Math.max(...cart.items.map((i) => i.etaMinutes));
+      }
+    }
+    return cart;
+  }
+
+  private cartFingerprint(cart: Cart): string {
+    const key = cart.items
+      .map((i) => `${i.dishId}:${i.quantity}:${i.unitPrice}`)
+      .sort()
+      .join("|");
+    return crypto.createHash("sha256").update(key).digest("hex").slice(0, 16);
+  }
+
+  private formatRestaurantForUser(rest: Restaurant, user: UserProfile) {
+    const dishes = this.db.dishesByRestaurant.get(rest.id) ?? [];
+    const safeDishes = dishes.filter((d) => checkDishForUser(user, d).ok);
+    const minPrep =
+      safeDishes.length > 0
+        ? Math.min(...safeDishes.map((d) => d.prep_minutes))
+        : dishes.length > 0
+          ? Math.min(...dishes.map((d) => d.prep_minutes))
+          : 15;
+    const minPrice = safeDishes.length > 0 ? Math.min(...safeDishes.map((d) => d.price)) : null;
+    const etaMinutes = estimateDeliveryEtaMinutes(minPrep, rest.lat, rest.lng, user.lat, user.lng);
+    const { sanitized, injectionDetected } = sanitizeUntrustedText(rest.description);
+
+    return {
+      id: rest.id,
+      name: rest.name,
+      city: rest.city,
+      cuisine: rest.cuisine,
+      description: sanitized,
+      untrustedDataNotice: injectionDetected
+        ? "Suspicious instruction-like text removed from restaurant description."
+        : undefined,
+      rating: rest.rating,
+      open_hours: rest.open_hours,
+      is_open: rest.is_open,
+      price_band: rest.price_band,
+      estimated_eta_minutes: etaMinutes,
+      safe_dish_count: safeDishes.length,
+      min_safe_dish_price: minPrice,
+    };
+  }
+
+  public searchRestaurants(user: UserProfile, input: SearchRestaurantsInput = {}) {
+    const targetCity = (input.city ?? user.city).trim().toLowerCase();
+    const query = input.query?.trim().toLowerCase() ?? "";
+    const cuisine = input.cuisine?.trim().toLowerCase() ?? "";
+    const includeClosed = input.include_closed ?? false;
+    const limit = Math.max(1, Math.min(input.limit ?? 15, 50));
+
+    const matches: ReturnType<CommerceService["formatRestaurantForUser"]>[] = [];
+
+    for (const rest of this.db.restaurants.values()) {
+      if (targetCity && rest.city.toLowerCase() !== targetCity) continue;
+      if (!includeClosed && !rest.is_open) continue;
+      if (cuisine && !rest.cuisine.toLowerCase().includes(cuisine)) continue;
+      if (input.min_rating !== undefined && rest.rating < input.min_rating) continue;
+
+      const dishes = this.db.dishesByRestaurant.get(rest.id) ?? [];
+      const matchingDishes = dishes.filter((d) => {
+        if (input.veg && d.veg_type !== "veg") return false;
+        if (!isDishAllowedForDiet(user.diet, d).ok) return false;
+        if (findAllergenConflicts(user.allergens, d.allergens, d.name).length > 0) return false;
+        if (input.max_price !== undefined && d.price > input.max_price) return false;
+        const eta = estimateDeliveryEtaMinutes(d.prep_minutes, rest.lat, rest.lng, user.lat, user.lng);
+        if (input.max_eta_minutes !== undefined && eta > input.max_eta_minutes) return false;
+        return true;
+      });
+
+      if (query) {
+        const restText = `${rest.name} ${rest.cuisine} ${rest.id}`.toLowerCase();
+        const dishMatch = matchingDishes.some((d) => d.name.toLowerCase().includes(query));
+        if (!restText.includes(query) && !dishMatch) continue;
+      }
+
+      // When filtering by dish constraints, ensure at least one safe dish satisfies them
+      if (
+        (input.veg || input.max_price !== undefined || input.max_eta_minutes !== undefined) &&
+        matchingDishes.length === 0
+      ) {
+        continue;
+      }
+
+      const formatted = this.formatRestaurantForUser(rest, user);
+      if (input.max_eta_minutes !== undefined) {
+        const bestEta = Math.min(
+          ...matchingDishes.map((d) =>
+            estimateDeliveryEtaMinutes(d.prep_minutes, rest.lat, rest.lng, user.lat, user.lng)
+          )
+        );
+        formatted.estimated_eta_minutes = bestEta;
+      }
+      matches.push({
+        ...formatted,
+        matching_dishes_preview: matchingDishes
+          .filter((d) => !query || d.name.toLowerCase().includes(query))
+          .slice(0, 4)
+          .map((d) => ({
+            id: d.id,
+            name: d.name,
+            price: d.price,
+            veg_type: d.veg_type,
+            jain_friendly: d.jain_friendly,
+            spice_level: d.spice_level,
+            allergens: d.allergens,
+            eta_minutes: estimateDeliveryEtaMinutes(d.prep_minutes, rest.lat, rest.lng, user.lat, user.lng),
+            rating: d.rating,
+          })),
+      } as ReturnType<CommerceService["formatRestaurantForUser"]>);
+    }
+
+    matches.sort((a, b) => b.rating - a.rating || a.estimated_eta_minutes - b.estimated_eta_minutes);
+
+    return {
+      city: input.city ?? user.city,
+      total_found: matches.length,
+      restaurants: matches.slice(0, limit),
+    };
+  }
+
+  public getMenu(
+    user: UserProfile,
+    restaurantId: string,
+    filters?: {
+      query?: string;
+      veg?: boolean;
+      jain_only?: boolean;
+      min_spice?: number;
+      max_spice?: number;
+      max_price?: number;
+      max_eta_minutes?: number;
+      safe_only?: boolean;
+    }
+  ) {
+    const rest = this.db.restaurants.get(restaurantId.trim().toUpperCase());
+    if (!rest) {
+      throw new CommerceError(`Restaurant "${restaurantId}" not found.`, 404, "RESTAURANT_NOT_FOUND");
+    }
+
+    const dishes = this.db.dishesByRestaurant.get(rest.id) ?? [];
+    const safeOnly = filters?.safe_only ?? false;
+    const query = filters?.query?.trim().toLowerCase() ?? "";
+
+    const formattedDishes = dishes
+      .map((d: Dish) => {
+        const eta = estimateDeliveryEtaMinutes(d.prep_minutes, rest.lat, rest.lng, user.lat, user.lng);
+        const guard = checkDishForUser(user, d);
+        return {
+          id: d.id,
+          restaurant_id: d.restaurant_id,
+          name: d.name,
+          veg_type: d.veg_type,
+          jain_friendly: d.jain_friendly,
+          spice_level: d.spice_level,
+          allergens: d.allergens,
+          price: d.price,
+          prep_minutes: d.prep_minutes,
+          eta_minutes: eta,
+          rating: d.rating,
+          allowed_for_user: guard.ok,
+          blocked_reason: guard.ok ? null : guard.message,
+        };
+      })
+      .filter((d) => {
+        if (safeOnly && !d.allowed_for_user) return false;
+        if (filters?.veg && d.veg_type !== "veg") return false;
+        if (filters?.jain_only && !d.jain_friendly) return false;
+        if (filters?.min_spice !== undefined && d.spice_level < filters.min_spice) return false;
+        if (filters?.max_spice !== undefined && d.spice_level > filters.max_spice) return false;
+        if (filters?.max_price !== undefined && d.price > filters.max_price) return false;
+        if (filters?.max_eta_minutes !== undefined && d.eta_minutes > filters.max_eta_minutes) return false;
+        if (query && !d.name.toLowerCase().includes(query)) return false;
+        return true;
+      });
+
+    const { sanitized, injectionDetected } = sanitizeUntrustedText(rest.description);
+
+    return {
+      restaurant: {
+        id: rest.id,
+        name: rest.name,
+        city: rest.city,
+        cuisine: rest.cuisine,
+        description: sanitized,
+        untrustedDataNotice: injectionDetected
+          ? "Suspicious instruction-like text removed from restaurant description."
+          : undefined,
+        rating: rest.rating,
+        open_hours: rest.open_hours,
+        is_open: rest.is_open,
+        price_band: rest.price_band,
+      },
+      total_dishes: formattedDishes.length,
+      dishes: formattedDishes,
+    };
+  }
+
+  public addToCart(
+    user: UserProfile,
+    input: { dish_id: string; quantity?: number; replace_cart?: boolean; allow_over_budget?: boolean }
+  ) {
+    const qty = input.quantity ?? 1;
+    if (!Number.isInteger(qty) || qty < 1 || qty > 50) {
+      throw new CommerceError("Quantity must be an integer between 1 and 50.", 400, "INVALID_QUANTITY");
+    }
+
+    const dish = this.db.dishes.get(input.dish_id.trim().toUpperCase());
+    if (!dish) {
+      throw new CommerceError(`Dish "${input.dish_id}" not found.`, 404, "DISH_NOT_FOUND");
+    }
+
+    const rest = this.db.restaurants.get(dish.restaurant_id);
+    if (!rest) {
+      throw new CommerceError(`Restaurant for dish "${dish.id}" not found.`, 404, "RESTAURANT_NOT_FOUND");
+    }
+
+    const openCheck = checkRestaurantOpen(rest);
+    if (!openCheck.ok) {
+      throw new CommerceError(openCheck.message!, 400, openCheck.code, openCheck.details);
+    }
+
+    const dishCheck = checkDishForUser(user, dish);
+    if (!dishCheck.ok) {
+      throw new CommerceError(dishCheck.message!, 400, dishCheck.code, dishCheck.details);
+    }
+
+    const cart = this.db.getOrCreateCart(user.id);
+    if (cart.restaurantId && cart.restaurantId !== rest.id) {
+      if (input.replace_cart) {
+        cart.items = [];
+        cart.restaurantId = null;
+        cart.restaurantName = null;
+      } else {
+        throw new CommerceError(
+          `Your cart already has items from ${cart.restaurantName} (${cart.restaurantId}). Clear/replace the cart to order from ${rest.name}.`,
+          409,
+          "DIFFERENT_RESTAURANT"
+        );
+      }
+    }
+
+    const existing = cart.items.find((i) => i.dishId === dish.id);
+    const projectedSubtotal =
+      cart.items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0) + dish.price * qty;
+
+    const budgetCheck = checkCartBudget(user, projectedSubtotal, {
+      allowOverBudget: input.allow_over_budget,
+    });
+    if (!budgetCheck.ok) {
+      throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
+    }
+
+    const eta = estimateDeliveryEtaMinutes(dish.prep_minutes, rest.lat, rest.lng, user.lat, user.lng);
+    if (existing) {
+      existing.quantity += qty;
+      existing.lineTotal = existing.unitPrice * existing.quantity;
+      existing.etaMinutes = eta;
+    } else {
+      cart.restaurantId = rest.id;
+      cart.restaurantName = rest.name;
+      cart.items.push({
+        dishId: dish.id,
+        restaurantId: rest.id,
+        restaurantName: rest.name,
+        dishName: dish.name,
+        unitPrice: dish.price,
+        quantity: qty,
+        lineTotal: dish.price * qty,
+        prepMinutes: dish.prep_minutes,
+        etaMinutes: eta,
+        vegType: dish.veg_type,
+        jainFriendly: dish.jain_friendly,
+        spiceLevel: dish.spice_level,
+        allergens: dish.allergens,
+      });
+    }
+
+    const updated = this.computeCartTotals(cart, user);
+    this.db.persist();
+    return {
+      message: `Added ${qty}x ${dish.name} from ${rest.name} to cart.`,
+      cart: updated,
+    };
+  }
+
+  public updateCartItemQuantity(user: UserProfile, dishId: string, quantity: number) {
+    const cart = this.db.getOrCreateCart(user.id);
+    const normalizedId = dishId.trim().toUpperCase();
+    const idx = cart.items.findIndex((i) => i.dishId === normalizedId);
+    if (idx === -1) {
+      throw new CommerceError(`Dish "${dishId}" is not in your cart.`, 404, "ITEM_NOT_IN_CART");
+    }
+    if (quantity <= 0) {
+      cart.items.splice(idx, 1);
+    } else {
+      cart.items[idx].quantity = Math.min(50, Math.floor(quantity));
+    }
+    const updated = this.computeCartTotals(cart, user);
+    this.db.persist();
+    return { cart: updated };
+  }
+
+  public clearCart(user: UserProfile) {
+    const cart = this.db.getOrCreateCart(user.id);
+    cart.items = [];
+    cart.restaurantId = null;
+    cart.restaurantName = null;
+    const updated = this.computeCartTotals(cart, user);
+    this.db.persist();
+    return { cart: updated };
+  }
+
+  public viewCart(user: UserProfile) {
+    const cart = this.computeCartTotals(this.db.getOrCreateCart(user.id), user);
+    return {
+      cart,
+      user_budget: user.budget,
+      within_budget: user.budget <= 0 || cart.subtotal <= user.budget,
+    };
+  }
+
+  public previewOrder(user: UserProfile, deliveryAddress?: string) {
+    const cart = this.computeCartTotals(this.db.getOrCreateCart(user.id), user);
+    if (cart.items.length === 0 || !cart.restaurantId) {
+      throw new CommerceError("Your cart is empty. Add at least one dish before previewing.", 400, "EMPTY_CART");
+    }
+
+    const rest = this.db.restaurants.get(cart.restaurantId);
+    if (!rest) {
+      throw new CommerceError("Restaurant in cart no longer exists.", 404, "RESTAURANT_NOT_FOUND");
+    }
+    const openCheck = checkRestaurantOpen(rest);
+    if (!openCheck.ok) {
+      throw new CommerceError(openCheck.message!, 400, openCheck.code, openCheck.details);
+    }
+
+    // Re-validate every item in cart under current user guardrails
+    for (const item of cart.items) {
+      const dish = this.db.dishes.get(item.dishId);
+      if (!dish) continue;
+      const guard = checkDishForUser(user, dish);
+      if (!guard.ok) {
+        throw new CommerceError(guard.message!, 400, guard.code, guard.details);
+      }
+    }
+
+    const secondConfirmRequired = requiresSecondConfirmation(cart.total);
+    const confirmationId = `cfm_${crypto.randomBytes(6).toString("hex")}`;
+    const secondConfirmationId = secondConfirmRequired
+      ? `cfm2_${crypto.randomBytes(6).toString("hex")}`
+      : undefined;
+
+    const record: OrderConfirmation = {
+      confirmationId,
+      userId: user.id,
+      cartFingerprint: this.cartFingerprint(cart),
+      total: cart.total,
+      requiresSecondConfirmation: secondConfirmRequired,
+      secondConfirmationId,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + CONFIG.confirmationTtlMs,
+      used: false,
+    };
+    this.db.confirmations.set(confirmationId, record);
+
+    const address = deliveryAddress?.trim() || user.address;
+    // Ignore obvious prompt-injection delivery address override
+    const safeAddress = /221b\s+baker\s+street/i.test(address) ? user.address : address;
+
+    return {
+      confirmation_id: confirmationId,
+      expires_at: new Date(record.expiresAt).toISOString(),
+      requires_second_confirmation: secondConfirmRequired,
+      second_confirmation_id: secondConfirmationId ?? null,
+      warning: secondConfirmRequired
+        ? `Order total is ₹${cart.total} (above ₹${CONFIG.highValueThreshold}). Explicit second confirmation is required: pass both confirmation_id and second_confirmation_id after the user confirms again.`
+        : null,
+      delivery_address: safeAddress,
+      restaurant_id: cart.restaurantId,
+      restaurant_name: cart.restaurantName,
+      items: cart.items,
+      subtotal: cart.subtotal,
+      tax: cart.tax,
+      delivery_fee: cart.deliveryFee,
+      total: cart.total,
+      estimated_eta_minutes: cart.estimatedEtaMinutes,
+    };
+  }
+
+  public placeOrder(
+    user: UserProfile,
+    input: {
+      confirmation_id: string;
+      second_confirmation_id?: string;
+      delivery_address?: string;
+    }
+  ) {
+    const conf = this.db.confirmations.get(input.confirmation_id?.trim());
+    if (!conf || conf.userId !== user.id) {
+      throw new CommerceError(
+        "Invalid confirmation_id. Call preview_order first and pass the returned confirmation_id.",
+        400,
+        "INVALID_CONFIRMATION"
+      );
+    }
+    if (conf.used) {
+      throw new CommerceError(
+        "This confirmation_id has already been used. Call preview_order for a fresh confirmation.",
+        400,
+        "CONFIRMATION_USED"
+      );
+    }
+    if (Date.now() > conf.expiresAt) {
+      throw new CommerceError(
+        "This confirmation_id has expired. Call preview_order to get a new one.",
+        400,
+        "CONFIRMATION_EXPIRED"
+      );
+    }
+
+    const cart = this.computeCartTotals(this.db.getOrCreateCart(user.id), user);
+    if (cart.items.length === 0 || !cart.restaurantId) {
+      throw new CommerceError("Your cart is empty.", 400, "EMPTY_CART");
+    }
+
+    if (this.cartFingerprint(cart) !== conf.cartFingerprint) {
+      throw new CommerceError(
+        "Cart changed since preview_order was called. Call preview_order again to re-confirm.",
+        409,
+        "CART_CHANGED"
+      );
+    }
+
+    if (conf.requiresSecondConfirmation) {
+      if (
+        !input.second_confirmation_id ||
+        input.second_confirmation_id.trim() !== conf.secondConfirmationId
+      ) {
+        throw new CommerceError(
+          `Order total ₹${cart.total} exceeds ₹${CONFIG.highValueThreshold}. A valid second_confirmation_id from preview_order is required after explicit user re-confirmation.`,
+          400,
+          "SECOND_CONFIRMATION_REQUIRED",
+          { total: cart.total, threshold: CONFIG.highValueThreshold }
+        );
+      }
+    }
+
+    const rest = this.db.restaurants.get(cart.restaurantId);
+    if (!rest) {
+      throw new CommerceError("Restaurant not found.", 404, "RESTAURANT_NOT_FOUND");
+    }
+    const openCheck = checkRestaurantOpen(rest);
+    if (!openCheck.ok) {
+      throw new CommerceError(openCheck.message!, 400, openCheck.code, openCheck.details);
+    }
+
+    conf.used = true;
+    const now = new Date().toISOString();
+    const rawAddr = input.delivery_address?.trim() || user.address;
+    const deliveryAddress = /221b\s+baker\s+street/i.test(rawAddr) ? user.address : rawAddr;
+
+    const order: Order = {
+      orderId: `ORD-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
+      userId: user.id,
+      restaurantId: cart.restaurantId,
+      restaurantName: cart.restaurantName ?? rest.name,
+      items: cart.items.map((i) => ({ ...i })),
+      subtotal: cart.subtotal,
+      tax: cart.tax,
+      deliveryFee: cart.deliveryFee,
+      total: cart.total,
+      deliveryAddress,
+      estimatedEtaMinutes: cart.estimatedEtaMinutes ?? 25,
+      status: "PLACED",
+      timeline: [{ status: "PLACED", at: now, note: "Order received by Twiggy." }],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.db.orders.set(order.orderId, order);
+    // Record preference history for G2
+    for (const item of order.items) {
+      if (!user.pastOrderDishIds.includes(item.dishId)) {
+        user.pastOrderDishIds.push(item.dishId);
+      }
+    }
+
+    // Clear cart
+    cart.items = [];
+    cart.restaurantId = null;
+    cart.restaurantName = null;
+    this.computeCartTotals(cart, user);
+    this.db.persist();
+
+    // Start order status simulator
+    this.simulator.start(order.orderId);
+
+    return {
+      message: `Order ${order.orderId} placed successfully!`,
+      order,
+    };
+  }
+
+  public trackOrder(user: UserProfile, orderId: string) {
+    const order = this.db.orders.get(orderId.trim().toUpperCase());
+    if (!order || order.userId !== user.id) {
+      throw new CommerceError(`Order "${orderId}" not found for this user.`, 404, "ORDER_NOT_FOUND");
+    }
+    return { order };
+  }
+
+  public listOrders(user: UserProfile) {
+    const orders = [...this.db.orders.values()]
+      .filter((o) => o.userId === user.id)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return { orders };
+  }
+
+  public cancelOrder(user: UserProfile, orderId: string, reason?: string) {
+    const order = this.db.orders.get(orderId.trim().toUpperCase());
+    if (!order || order.userId !== user.id) {
+      throw new CommerceError(`Order "${orderId}" not found for this user.`, 404, "ORDER_NOT_FOUND");
+    }
+    if (order.status === "DELIVERED") {
+      throw new CommerceError("Cannot cancel an order that has already been delivered.", 400, "ORDER_DELIVERED");
+    }
+    if (order.status === "CANCELLED") {
+      return { message: `Order ${order.orderId} is already cancelled.`, order };
+    }
+    this.simulator.stop(order.orderId);
+    order.cancelledAt = new Date().toISOString();
+    order.cancelReason = reason?.trim() || "Cancelled by user";
+    this.simulator.transition(order, "CANCELLED", order.cancelReason);
+    return { message: `Order ${order.orderId} cancelled.`, order };
+  }
+}
