@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { CONFIG } from "../config.js";
+import { CONFIG, resolveAddressCoordinates } from "../config.js";
 import type { DataStore } from "../db/store.js";
 import { findAllergenConflicts } from "../lib/allergens.js";
 import { isDishAllowedForDiet } from "../lib/diet.js";
@@ -546,6 +546,23 @@ export class CommerceService {
     // Ignore obvious prompt-injection delivery address override
     const safeAddress = /221b\s+baker\s+street/i.test(address) ? user.address : address;
 
+    // Compute ETA from the PREVIEWED delivery address coordinates without mutating the saved profile
+    const previewCoords = resolveAddressCoordinates(user.city, safeAddress);
+    const previewItems = cart.items.map((item) => ({
+      ...item,
+      etaMinutes: estimateDeliveryEtaMinutes(
+        item.prepMinutes,
+        rest.lat,
+        rest.lng,
+        previewCoords.lat,
+        previewCoords.lng
+      ),
+    }));
+    const previewEtaMinutes =
+      previewItems.length > 0
+        ? Math.max(...previewItems.map((i) => i.etaMinutes))
+        : cart.estimatedEtaMinutes ?? 25;
+
     const secondConfirmRequired = requiresSecondConfirmation(cart.total);
     const confirmationId = `cfm_${crypto.randomBytes(6).toString("hex")}`;
     const secondConfirmationId = secondConfirmRequired
@@ -560,6 +577,7 @@ export class CommerceService {
       userId: user.id,
       cartFingerprint: this.cartFingerprint(cart, user, safeAddress),
       deliveryAddress: safeAddress,
+      estimatedEtaMinutes: previewEtaMinutes,
       total: cart.total,
       requiresSecondConfirmation: secondConfirmRequired,
       secondConfirmationId,
@@ -582,12 +600,12 @@ export class CommerceService {
       delivery_address: safeAddress,
       restaurant_id: cart.restaurantId,
       restaurant_name: cart.restaurantName,
-      items: cart.items,
+      items: previewItems,
       subtotal: cart.subtotal,
       tax: cart.tax,
       delivery_fee: cart.deliveryFee,
       total: cart.total,
-      estimated_eta_minutes: cart.estimatedEtaMinutes,
+      estimated_eta_minutes: previewEtaMinutes,
     };
   }
 
@@ -755,7 +773,7 @@ export class CommerceService {
       deliveryFee: cart.deliveryFee,
       total: cart.total,
       deliveryAddress,
-      estimatedEtaMinutes: cart.estimatedEtaMinutes ?? 25,
+      estimatedEtaMinutes: conf.estimatedEtaMinutes,
       status: "PLACED",
       timeline: [{ status: "PLACED", at: now, note: "Order received by Twiggy." }],
       createdAt: now,

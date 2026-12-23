@@ -282,7 +282,7 @@ export class GenieAgent {
       tax: cart.tax,
       delivery_fee: cart.deliveryFee,
       total: cart.total,
-      estimated_eta_minutes: cart.estimatedEtaMinutes,
+      estimated_eta_minutes: conf.estimatedEtaMinutes,
     };
   }
 

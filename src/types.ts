@@ -89,6 +89,7 @@ export interface OrderConfirmation {
   userId: string;
   cartFingerprint: string;
   deliveryAddress: string;
+  estimatedEtaMinutes: number;
   total: number;
   requiresSecondConfirmation: boolean;
   secondConfirmationId?: string;
