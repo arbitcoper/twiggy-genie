@@ -28,6 +28,20 @@ export function isUnambiguousApproval(text: string): boolean {
   );
 }
 
+export function isBudgetOverrideApproval(text: string): boolean {
+  const lower = text.trim().toLowerCase();
+  return /\b(increase|raise|override|ignore|exceed|remove|lift|skip)\s+(?:the\s+|my\s+)?budget\b|\bproceed\s+over\s+(?:the\s+|my\s+)?budget\b|\ballow\s+over[\s-]budget\b|\bover\s+(?:the\s+|my\s+)?budget\s+is\s+(?:ok|okay|fine)\b/.test(
+    lower
+  );
+}
+
+export function isClearCartRequest(text: string): boolean {
+  const lower = text.trim().toLowerCase().replace(/[.!]+$/g, "").trim();
+  return /^(?:please\s+)?(?:clear|empty|reset|wipe)\s+(?:the\s+|my\s+)?cart$|^remove\s+(?:all|everything)(?:\s+items?)?(?:\s+from\s+(?:the\s+|my\s+)?cart)?$/.test(
+    lower
+  );
+}
+
 export function extractMaxEtaMinutes(text: string): number | null {
   const lower = text.toLowerCase();
   const match = lower.match(
@@ -309,14 +323,25 @@ export class GenieAgent {
         case "get_menu":
           data = this.commerce.getMenu(user, String(args.restaurant_id ?? ""), args);
           break;
-        case "add_to_cart":
+        case "add_to_cart": {
+          // NEVER allow an LLM to mutate/double the cart during an explicit order approval turn!
+          if (latestUserMessage !== undefined && isUnambiguousApproval(latestUserMessage)) {
+            throw new CommerceError(
+              "Blocked add_to_cart on an order confirmation turn. Do not add or duplicate items when the user is confirming their existing cart.",
+              400,
+              "CART_MUTATION_ON_APPROVAL"
+            );
+          }
+          // NEVER let the LLM unilaterally set allow_over_budget=true without user approval
+          const userApprovedOverBudget = this.commerce.getSessionConstraints(user.id).allowOverBudget;
           data = this.commerce.addToCart(user, {
             dish_id: String(args.dish_id ?? ""),
             quantity: args.quantity !== undefined ? Number(args.quantity) : undefined,
             replace_cart: Boolean(args.replace_cart),
-            allow_over_budget: Boolean(args.allow_over_budget),
+            allow_over_budget: userApprovedOverBudget,
           });
           break;
+        }
         case "view_cart":
           data = this.commerce.viewCart(user);
           break;
@@ -467,6 +492,37 @@ export class GenieAgent {
   ): Promise<AgentRunResult> {
     const startMs = Date.now();
     const latestText = history[history.length - 1]?.content?.trim() ?? "";
+
+    // Deterministic cart clear (so the LLM never fakes clearing the cart with add_to_cart qty=0)
+    if (isClearCartRequest(latestText)) {
+      const startClear = Date.now();
+      this.commerce.clearCart(user);
+      const reply = "Your cart has been cleared. Let me know what you'd like to order next!";
+      const trace: ToolTraceEntry = {
+        tool: "view_cart",
+        args: { action: "clear" },
+        resultSummary: "Cart cleared (0 items, total ₹0)",
+        ok: true,
+        durationMs: Date.now() - startClear,
+      };
+      callbacks?.onTool?.(trace);
+      this.emitReplyChunked(reply, callbacks);
+      return {
+        reply,
+        toolTrace: [trace],
+        provider: "local-action",
+        model: "clear-cart-v1",
+        estimatedCostUsd: 0,
+        latencyMs: Date.now() - startMs,
+        pendingConfirmation: null,
+      };
+    }
+
+    // Track explicit user budget-override approval in code
+    if (isBudgetOverrideApproval(latestText)) {
+      this.commerce.setSessionAllowOverBudget(user.id, true);
+    }
+
     const turnKey = this.computeTurnKey(history);
     // Snapshot ONLY an active preview that was ALREADY PRESENTED to the user before this turn
     const priorPreviewId =
