@@ -10,7 +10,8 @@
     "build:web": "npm --prefix web run build",
     "start": "node dist/server.js",
     "test": "tsx --test tests/*.test.ts",
-    "eval": "tsx evals/run-evals.ts"
+    "eval": "tsx evals/run-evals.ts",
+    "eval:offline": "tsx evals/run-evals.ts --offline"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",
