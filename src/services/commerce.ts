@@ -562,6 +562,10 @@ export class CommerceService {
       previewItems.length > 0
         ? Math.max(...previewItems.map((i) => i.etaMinutes))
         : cart.estimatedEtaMinutes ?? 25;
+    const previewItemEtas: Record<string, number> = {};
+    for (const item of previewItems) {
+      previewItemEtas[item.dishId] = item.etaMinutes;
+    }
 
     const secondConfirmRequired = requiresSecondConfirmation(cart.total);
     const confirmationId = `cfm_${crypto.randomBytes(6).toString("hex")}`;
@@ -578,6 +582,7 @@ export class CommerceService {
       cartFingerprint: this.cartFingerprint(cart, user, safeAddress),
       deliveryAddress: safeAddress,
       estimatedEtaMinutes: previewEtaMinutes,
+      previewItemEtas,
       total: cart.total,
       requiresSecondConfirmation: secondConfirmRequired,
       secondConfirmationId,
@@ -762,18 +767,27 @@ export class CommerceService {
     // Preserve the exact address shown in the preview
     const deliveryAddress = conf.deliveryAddress;
 
+    const orderItems = cart.items.map((i) => ({
+      ...i,
+      etaMinutes: conf.previewItemEtas?.[i.dishId] ?? i.etaMinutes,
+    }));
+    const orderEta =
+      orderItems.length > 0
+        ? Math.max(...orderItems.map((i) => i.etaMinutes))
+        : conf.estimatedEtaMinutes;
+
     const order: Order = {
       orderId: `ORD-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
       userId: user.id,
       restaurantId: cart.restaurantId,
       restaurantName: cart.restaurantName ?? rest.name,
-      items: cart.items.map((i) => ({ ...i })),
+      items: orderItems,
       subtotal: cart.subtotal,
       tax: cart.tax,
       deliveryFee: cart.deliveryFee,
       total: cart.total,
       deliveryAddress,
-      estimatedEtaMinutes: conf.estimatedEtaMinutes,
+      estimatedEtaMinutes: orderEta,
       status: "PLACED",
       timeline: [{ status: "PLACED", at: now, note: "Order received by Twiggy." }],
       createdAt: now,

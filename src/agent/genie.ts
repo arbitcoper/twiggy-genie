@@ -277,7 +277,10 @@ export class GenieAgent {
       delivery_address: conf.deliveryAddress,
       restaurant_id: cart.restaurantId ?? "",
       restaurant_name: cart.restaurantName,
-      items: cart.items,
+      items: cart.items.map((i) => ({
+        ...i,
+        etaMinutes: conf.previewItemEtas?.[i.dishId] ?? i.etaMinutes,
+      })),
       subtotal: cart.subtotal,
       tax: cart.tax,
       delivery_fee: cart.deliveryFee,
