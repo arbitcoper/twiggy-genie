@@ -175,7 +175,7 @@ const TOOL_DEFS: ToolDef[] = [
   },
   {
     name: "add_to_cart",
-    description: "Add a dish to cart under strict diet, allergen, open-restaurant, and budget checks.",
+    description: "Add a NEW dish (or ADD more quantity of an existing dish) to cart under strict diet, allergen, open-restaurant, and budget checks. To REDUCE, SET, or REMOVE an existing item's quantity, use set_cart_item_quantity instead.",
     parameters: {
       type: "object",
       properties: {
@@ -185,6 +185,18 @@ const TOOL_DEFS: ToolDef[] = [
         allow_over_budget: { type: "boolean" },
       },
       required: ["dish_id"],
+    },
+  },
+  {
+    name: "set_cart_item_quantity",
+    description: "Set the EXACT quantity of a dish already in the cart (use 0 to remove it). Use this whenever reducing, lowering, adjusting to fit a budget, or removing items.",
+    parameters: {
+      type: "object",
+      properties: {
+        dish_id: { type: "string" },
+        quantity: { type: "integer" },
+      },
+      required: ["dish_id", "quantity"],
     },
   },
   {
@@ -251,6 +263,11 @@ function summarizeResult(tool: string, result: unknown, ok: boolean): string {
       return `Loaded ${obj.total_dishes ?? 0} dishes for ${(obj.restaurant as { id?: string })?.id ?? ""}`;
     case "add_to_cart":
       return String(obj.message ?? "Updated cart");
+    case "set_cart_item_quantity": {
+      const cart = obj.cart as { items?: Array<{ quantity: number; dishName: string }>; total?: number } | undefined;
+      const first = cart?.items?.[0];
+      return first ? `Set quantity to ${first.quantity}x ${first.dishName} (total ₹${cart?.total ?? 0})` : "Item removed (cart empty)";
+    }
     case "view_cart": {
       const cart = obj.cart as { items?: unknown[]; total?: number } | undefined;
       return `${cart?.items?.length ?? 0} item(s), total ₹${cart?.total ?? 0}`;
@@ -348,6 +365,23 @@ export class GenieAgent {
               "CART_MUTATION_ON_APPROVAL"
             );
           }
+          // Prevent LLM from accidentally ADDING more when user asked to REDUCE/ADJUST an item already in cart
+          const wantsReduceOrAdjust =
+            latestUserMessage !== undefined &&
+            /\b(reduce|lower|decrease|adjust\s+(?:the\s+|my\s+)?(?:quantity|qty)|keep\s+under\s+budget|fit\s+(?:within|under)\s+budget)\b/i.test(
+              latestUserMessage
+            );
+          const targetDishId = String(args.dish_id ?? "").trim().toUpperCase();
+          const alreadyInCart = this.db
+            .getOrCreateCart(user.id)
+            .items.some((i) => i.dishId === targetDishId);
+          if (wantsReduceOrAdjust && alreadyInCart) {
+            throw new CommerceError(
+              `Dish ${targetDishId} is already in your cart. Call set_cart_item_quantity to set or reduce its exact quantity instead of add_to_cart.`,
+              400,
+              "USE_SET_QUANTITY"
+            );
+          }
           // Block runaway duplicate add_to_cart loops within a single LLM turn (e.g. 21x five times)
           const dishKey = `${String(args.dish_id ?? "").trim().toUpperCase()}:${Number(args.quantity ?? 1)}`;
           if (seenAddsInTurn) {
@@ -370,6 +404,21 @@ export class GenieAgent {
             allow_over_budget: userApprovedOverBudget,
           });
           seenAddsInTurn?.add(dishKey);
+          break;
+        }
+        case "set_cart_item_quantity": {
+          if (latestUserMessage !== undefined && isUnambiguousApproval(latestUserMessage)) {
+            throw new CommerceError(
+              "Blocked set_cart_item_quantity on an order confirmation turn.",
+              400,
+              "CART_MUTATION_ON_APPROVAL"
+            );
+          }
+          data = this.commerce.updateCartItemQuantity(
+            user,
+            String(args.dish_id ?? ""),
+            Number(args.quantity ?? 0)
+          );
           break;
         }
         case "view_cart":
@@ -646,7 +695,10 @@ export class GenieAgent {
       onToken: callbacks?.onToken,
       onTool: (entry) => {
         capturedTrace.push(entry);
-        if (entry.ok && ["add_to_cart", "place_order", "cancel_order"].includes(entry.tool)) {
+        if (
+          entry.ok &&
+          ["add_to_cart", "set_cart_item_quantity", "place_order", "cancel_order"].includes(entry.tool)
+        ) {
           alreadyMutated = true;
         }
         callbacks?.onTool?.(entry);

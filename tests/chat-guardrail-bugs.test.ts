@@ -237,3 +237,26 @@ test("Transcript bug 7: 'adjust the quantity' keeps existing cart and never repl
     sim.stopAll();
   }
 });
+
+test("Transcript bug 8: set_cart_item_quantity reduces cart cleanly while add_to_cart is blocked on reduce/adjust", async () => {
+  const { agent, commerce, makeUser, sim } = setup();
+  const user = makeUser({ budget: 5000 });
+  commerce.addToCart(user, { dish_id: "D0001", quantity: 5 });
+
+  const restore = mockGemini([
+    [{ functionCall: { name: "add_to_cart", args: { dish_id: "D0001", quantity: 2 } } }], // wrong tool -> blocked
+    [{ functionCall: { name: "set_cart_item_quantity", args: { dish_id: "D0001", quantity: 2 } } }], // right tool -> sets to 2
+    [{ text: "Updated to 2x Mysore Masala Dosa." }],
+  ]);
+
+  try {
+    const res = await agent.run(user, [{ role: "user", content: "adjust the quantity to keep under budget" }]);
+    assert.equal(res.toolTrace[0].ok, false);
+    assert.match(res.toolTrace[0].resultSummary, /USE_SET_QUANTITY/);
+    assert.equal(res.toolTrace[1].ok, true);
+    assert.equal(commerce.viewCart(user).cart.items[0].quantity, 2);
+  } finally {
+    restore();
+    sim.stopAll();
+  }
+});
