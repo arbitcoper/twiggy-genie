@@ -149,3 +149,31 @@ test("Transcript bug 4: 'yes increase the budget' unlocks add_to_cart and previe
     sim.stopAll();
   }
 });
+
+test("Transcript bug 5: 'proceed with order' directly after a budget-exceeded prompt unlocks override (not silently 20→4)", async () => {
+  const { agent, commerce, makeUser, sim } = setup();
+  const user = makeUser({ budget: 500 });
+
+  const restore = mockGemini([
+    [{ functionCall: { name: "add_to_cart", args: { dish_id: "D0001", quantity: 5 } } }],
+    [{ functionCall: { name: "preview_order", args: {} } }],
+    [{ text: "Preview ready for 5x Mysore Masala Dosa." }],
+  ]);
+
+  try {
+    const res = await agent.run(user, [
+      { role: "user", content: "order 5 dosas" },
+      {
+        role: "assistant",
+        content:
+          "The total for 5 dosas would be ₹1,801, which exceeds your budget of ₹500. Would you like to proceed with this order, or reduce the quantity?",
+      },
+      { role: "user", content: "proceed with order" },
+    ]);
+    assert.equal(commerce.viewCart(user).cart.items[0].quantity, 5);
+    assert.equal(res.pendingConfirmation?.total, 1801);
+  } finally {
+    restore();
+    sim.stopAll();
+  }
+});

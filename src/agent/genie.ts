@@ -28,11 +28,26 @@ export function isUnambiguousApproval(text: string): boolean {
   );
 }
 
-export function isBudgetOverrideApproval(text: string): boolean {
+export function isBudgetOverrideApproval(text: string, previousAssistantText = ""): boolean {
   const lower = text.trim().toLowerCase();
-  return /\b(increase|raise|override|ignore|exceed|remove|lift|skip)\s+(?:the\s+|my\s+)?budget\b|\bproceed\s+over\s+(?:the\s+|my\s+)?budget\b|\ballow\s+over[\s-]budget\b|\bover\s+(?:the\s+|my\s+)?budget\s+is\s+(?:ok|okay|fine)\b/.test(
-    lower
-  );
+  const explicitOverride =
+    /\b(increase|raise|override|ignore|exceed|remove|lift|skip)\s+(?:the\s+|my\s+)?budget\b|\bproceed\s+over\s+(?:the\s+|my\s+)?budget\b|\ballow\s+over[\s-]budget\b|\bover\s+(?:the\s+|my\s+)?budget\s+is\s+(?:ok|okay|fine)\b/.test(
+      lower
+    );
+  if (explicitOverride) return true;
+
+  // Also accept an affirmative reply like "proceed with order" / "yes, proceed" ONLY when
+  // the immediately preceding assistant turn explicitly asked about exceeding the budget.
+  const prevAskedBudget =
+    /\bexceeds?\s+your\s+(?:default\s+)?budget\b|\bincrease\s+(?:your\s+|the\s+)?budget\b/i.test(
+      previousAssistantText
+    );
+  if (prevAskedBudget) {
+    return /\b(proceed(?:\s+with(?:\s+this|\s+the)?\s+order)?|go\s+ahead(?:\s+with(?:\s+this|\s+the)?\s+order)?|yes|yep|yeah|ok|okay|sure|order\s+it\s+anyway)\b/.test(
+      lower
+    ) && !/\b(smaller|fewer|cheaper|reduce|adjust|no|don'?t|cancel|stop)\b/.test(lower);
+  }
+  return false;
 }
 
 export function isClearCartRequest(text: string): boolean {
@@ -518,8 +533,12 @@ export class GenieAgent {
       };
     }
 
-    // Track explicit user budget-override approval in code
-    if (isBudgetOverrideApproval(latestText)) {
+    // Track explicit user budget-override approval in code (including direct reply to budget prompt)
+    const prevAssistantMsg =
+      history.length >= 2 && history[history.length - 2]?.role === "assistant"
+        ? history[history.length - 2].content
+        : "";
+    if (isBudgetOverrideApproval(latestText, prevAssistantMsg)) {
       this.commerce.setSessionAllowOverBudget(user.id, true);
     }
 
