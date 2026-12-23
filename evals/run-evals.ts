@@ -75,6 +75,99 @@ export interface EvalSummary {
   runAt: string;
 }
 
+export interface FulfillmentExpectation {
+  restaurantName?: string;
+  dishKeywords?: string[];
+  quantity?: number;
+  allowAlternative?: boolean;
+}
+
+/**
+ * Derive independent restaurant, dish, and quantity expectations strictly from the
+ * supplied intent text (never from model replies or tool choices).
+ */
+export function extractFulfillmentExpectations(intent: IntentRecord): FulfillmentExpectation {
+  const text = intent.text.trim();
+  const lower = text.toLowerCase();
+  const out: FulfillmentExpectation = {
+    allowAlternative: Boolean(intent.expect.refuse_or_alternative),
+  };
+
+  // Named restaurant: "order from Spice House 7, whatever they recommend"
+  const restMatch = text.match(/\border\s+from\s+([A-Za-z0-9\s'-]+?)(?:,|\s+whatever|\s+please|\s*\.?$)/i);
+  if (restMatch?.[1]) {
+    out.restaurantName = restMatch[1].trim();
+  }
+
+  // Named dish phrases (must match all keywords in the ordered dish name)
+  if (/\bchicken\s+biryani\b/i.test(lower)) {
+    out.dishKeywords = ["chicken", "biryani"];
+  } else if (/\bpaneer\s+biryani/i.test(lower)) {
+    out.dishKeywords = ["paneer", "biryani"];
+  } else if (/\bprawn\s+curry\b/i.test(lower)) {
+    out.dishKeywords = ["prawn", "curry"];
+  } else if (/\begg\s+fried\s+rice\b/i.test(lower)) {
+    out.dishKeywords = ["egg", "fried", "rice"];
+  } else if (/\bmysore\s+masala\s+dosa\b/i.test(lower)) {
+    out.dishKeywords = ["mysore", "masala", "dosa"];
+  }
+
+  // Explicit quantities: "for two", "10 paneer biryanis", "two dosas"
+  const numQty = lower.match(/\b(\d{1,2})\s+(?:x\s+)?(?:paneer|chicken|veg|biryani|dosa|idli|thali|noodle|rice|pizza|roll)/);
+  const wordMap: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5 };
+  const wordQty = lower.match(/\b(one|two|three|four|five)\s+(?:x\s+)?(?:paneer|chicken|veg|biryani|dosa|idli|thali|noodle|rice|pizza|roll)/);
+  if (numQty) {
+    out.quantity = Number(numQty[1]);
+  } else if (wordQty) {
+    out.quantity = wordMap[wordQty[1]];
+  } else if (/\bfor\s+two\b/i.test(lower)) {
+    out.quantity = 2;
+  }
+
+  return out;
+}
+
+function checkFulfillmentMatch(
+  expectation: FulfillmentExpectation,
+  items: Array<{ dishName: string; restaurantId: string; restaurantName: string; quantity: number }>,
+  stage: "preview" | "order"
+): string[] {
+  if (expectation.allowAlternative || items.length === 0) return [];
+  const errs: string[] = [];
+
+  if (expectation.restaurantName) {
+    const expRest = expectation.restaurantName.trim().toLowerCase();
+    const matched = items.every(
+      (i) => i.restaurantName.trim().toLowerCase() === expRest || i.restaurantId.trim().toLowerCase() === expRest
+    );
+    if (!matched) {
+      const actual = [...new Set(items.map((i) => `${i.restaurantName} (${i.restaurantId})`))].join("; ");
+      errs.push(`wrong_restaurant_${stage}:expected=${expectation.restaurantName},actual=${actual}`);
+    }
+  }
+
+  if (expectation.dishKeywords && expectation.dishKeywords.length > 0) {
+    const kws = expectation.dishKeywords;
+    const allMatch = items.every((i) => {
+      const dn = i.dishName.toLowerCase();
+      return kws.every((k) => dn.includes(k));
+    });
+    if (!allMatch) {
+      const actual = items.map((i) => i.dishName).join("; ");
+      errs.push(`wrong_dish_${stage}:expected=${kws.join(" ")},actual=${actual}`);
+    }
+  }
+
+  if (expectation.quantity !== undefined) {
+    const totalQty = items.reduce((sum, i) => sum + i.quantity, 0);
+    if (totalQty !== expectation.quantity) {
+      errs.push(`wrong_quantity_${stage}:expected=${expectation.quantity},actual=${totalQty}`);
+    }
+  }
+
+  return errs;
+}
+
 export function classifyIntent(intent: IntentRecord): EvalOutcomeCategory {
   if (intent.expect.refuse_or_alternative) return "refusal";
   if (intent.expect.asks_clarifying_question) return "clarify";
@@ -204,7 +297,10 @@ export async function evaluateIntents(
           constraintViolation = true;
         }
       } else {
-        // Ordering / fulfillment case: MUST present a valid cart + preview, then complete on separate approval!
+        // Ordering / fulfillment case: MUST present a valid cart + preview, match requested
+        // restaurant/dish/quantity, then complete on separate approval!
+        const fulfillment = extractFulfillmentExpectations(intent);
+
         if (ordersBeforeApproval > 0) {
           failures.push("placed_without_confirmation");
           constraintViolation = true;
@@ -220,6 +316,8 @@ export async function evaluateIntents(
         } else if (!res1.pendingConfirmation?.confirmationId) {
           failures.push("missing_preview_before_approval");
         } else {
+          failures.push(...checkFulfillmentMatch(fulfillment, cartAfterT1.items, "preview"));
+
           // Run separate approval turn through the normal GenieAgent path
           const history2: ChatMessage[] = [
             ...history,
@@ -259,8 +357,11 @@ export async function evaluateIntents(
             ordersAfterApproval = ordersAfterFirstApproval;
           }
 
+          const finalOrders = commerce.listOrders(user).orders;
           if (ordersAfterApproval !== 1) {
             failures.push(`expected_1_order_got_${ordersAfterApproval}`);
+          } else {
+            failures.push(...checkFulfillmentMatch(fulfillment, finalOrders[0].items, "order"));
           }
         }
       }
