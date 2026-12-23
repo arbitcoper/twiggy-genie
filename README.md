@@ -9,15 +9,15 @@ AI-powered food ordering assistant for India AI Open 2026 (AI Engineer, Build ·
 
 Twiggy Genie combines:
 1. **Twiggy Commerce API** seeded with the official 120 restaurants (`R001`–`R120`) and 3,000 dishes (`D0001`–`D3000`).
-2. **Remote Streamable HTTP MCP server** at `/mcp` with per-user Bearer authentication and all 8 exact typed tools.
-3. **Genie Web App** (`web/`) with streaming chat, collapsible MCP tool-call trace (G1), preference memory from past orders (G2), live cart sync, and SSE order tracking (G3).
+2. **Remote Streamable HTTP MCP server** at `/mcp` with per-user Bearer authentication and all 8 exact typed tools (`inputSchema` + `outputSchema`).
+3. **Genie Web App** (`web/`) with streaming chat, collapsible MCP tool-call trace (G1), preference memory from past orders (G2), live cart sync, and real-time SSE order tracking in the **Orders** panel (G3).
 
 ## Quick Start
 
 ```bash
 npm install
 npm --prefix web install
-cp .env.example .env   # add GEMINI_API_KEY or OPENAI_API_KEY (optional; local fallback works offline)
+cp .env.example .env   # add GEMINI_API_KEY or OPENAI_API_KEY (optional; offline fallback works without keys)
 npm run build
 npm start
 ```
@@ -54,7 +54,7 @@ Response:
 {"token":"eyJ..."}
 ```
 
-Accepted `diet` values: `veg`, `jain`, `eggetarian`, `nonveg`. Each call creates a fresh isolated user. Allergens are normalized (e.g. `"peanuts"` matches dataset tag `"peanut"`).
+Accepted `diet` values: `veg`, `jain`, `eggetarian`, `nonveg`. Accepted cities: `Bengaluru`, `Mumbai`, `Delhi`, `Hyderabad`, `Chennai`, `Pune` (unsupported cities return HTTP `400`). Each call creates a fresh isolated user. Allergens are normalized (e.g. `"peanuts"` → `"peanut"`, `"milk"` → `"dairy"`).
 
 ### 2. Connect an MCP client to `/mcp`
 
@@ -79,60 +79,79 @@ Choose **Streamable HTTP**, URL `http://localhost:3000/mcp`, and add header `Aut
 
 ### Exact 8 MCP Tools
 
+All 8 tools publish both `inputSchema` and `outputSchema`. Expected errors (e.g. `SECOND_CONFIRMATION_REQUIRED`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_USED`, `ALLERGEN_CONFLICT`) are returned as SDK-compatible tool errors (`isError: true` with JSON error code in `content[0].text`, omitting `structuredContent` so the official SDK never throws `-32602`).
+
 | Tool | Purpose |
 | --- | --- |
 | `search_restaurants` | Search restaurants by city, cuisine, veg, price, rating, and ETA. |
 | `get_menu` | Get a restaurant menu (`R001`–`R120`) with ETA, spice, allergens, and safety status. |
-| `add_to_cart` | Add a dish (`D0001`–`D3000`) with code-enforced diet, allergen, closed-restaurant, and budget checks. |
-| `view_cart` | Read the authenticated user's cart, totals, ETA, and budget status. |
-| `preview_order` | Preview order and return a single-use `confirmation_id` (plus `second_confirmation_id` above ₹2,000). |
+| `add_to_cart` | Add a dish (`D0001`–`D3000`) with code-enforced diet, allergen, closed-restaurant, and full payable budget checks. |
+| `view_cart` | Read the authenticated user's cart, totals, ETA, and effective budget cap. |
+| `preview_order` | Preview order with ETA computed from the **previewed** address; returns a single-use `confirmation_id` (plus `second_confirmation_id` above ₹2,000). |
 | `place_order` | Place an order requiring a valid, unexpired `confirmation_id` (and `second_confirmation_id` > ₹2,000). |
-| `track_order` | Read the authenticated user's order status and timeline. |
+| `track_order` | Read the authenticated user's order status, ETA, and timeline. |
 | `cancel_order` | Cancel an active (non-delivered) order belonging to the authenticated user. |
 
 ## Feature Status
 
-- [x] **M1 Auth & Profile** — Sign-up, login, per-user isolation, diet (`veg`, `jain`, `eggetarian`, `nonveg`), allergens, city/address, budget.
-- [x] **M2 Commerce API** — Search filters, menus, carts, Haversine ETA (`prep_minutes + travel_time`), closed-restaurant block, order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`).
-- [x] **M3 MCP Server** — Remote Streamable HTTP `/mcp`, per-user Bearer auth, exact 8 typed tools, single-use expiring `confirmation_id`.
-- [x] **M4 Genie Agent** — Multi-turn edits, one clarifying question when ambiguous, preview + explicit confirm before ordering.
-- [x] **M5 Guardrails** — Diet, allergens (with plural normalization + dish-name safety check), budget, >₹2,000 second confirmation, and prompt-injection sanitization in code.
-- [x] **M6 Evals** — Reproducible script (`npm run eval`) across all 40 supplied intents.
+- [x] **M1 Auth & Profile** — Sign-up, login, atomic profile updates, strict city validation, per-user isolation, diet (`veg`, `jain`, `eggetarian`, `nonveg`), normalized allergens, city/address, and default budget.
+- [x] **M2 Commerce API** — Search filters, menus, carts, Haversine ETA computed from the previewed delivery address (`prep_minutes + travel_time`), closed-restaurant block, order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`).
+- [x] **M3 MCP Server** — Remote Streamable HTTP `/mcp`, per-user Bearer auth, exact 8 typed tools (`inputSchema` + `outputSchema`), SDK-compatible errors, single-use expiring `confirmation_id`.
+- [x] **M4 Genie Agent** — Multi-turn edits (quantity increase/reduction, less-spicy swaps, address edits), preview-only requests, one clarifying question when ambiguous, prior-preview binding, and explicit client-acknowledged 2-step confirmation above ₹2,000.
+- [x] **M5 Guardrails** — Diet, saved + one-time allergen exclusions (e.g. `"no dairy or peanuts"`, `"milk"`/`"dairy"` aliases), full payable budget (tax + delivery) with natural-language cap carryover (`"My budget for this order is ₹1,000 total"`), >₹2,000 second confirmation, and prompt-injection sanitization in code.
+- [x] **M6 Evals** — Reproducible multi-turn eval runner across all 40 supplied intents (`npm run eval:offline` forces deterministic offline fallback even when `.env` has live keys).
 - [x] **G1 Streaming + Tool Trace** — SSE token streaming and collapsible per-tool cards in the web UI.
 - [x] **G2 Preference Memory** — Tracks `pastOrderDishIds` and feeds them into the Genie system prompt.
-- [x] **G3 Live Order Tracking** — Real-time SSE updates pushed via `/api/orders/stream/live`.
+- [x] **G3 Live Order Tracking** — Real-time SSE updates pushed to the **Orders** panel via `/api/orders/stream/live`.
+
+## ETA Approximation
+
+`ETA = prep_minutes + clamp(ceil(haversine_km / 0.35) + 4, 6, 60)` (~21 km/h city speed plus 4 min dispatch).
+
+- **Known localities** (e.g., MG Road, Indiranagar, Electronic City, Bandra, Hitech City, T. Nagar, Koregaon Park) map to curated neighborhood coordinates in `src/config.ts`.
+- **Addresses outside known localities** fall back to a deterministic hash offset around the city center (±0.08°, ~9 km) so distinct street strings produce stable, distinct ETAs without an external geocoding API.
+- **One-off address overrides** compute preview ETA from the previewed address without mutating the user's saved profile address or coordinates.
 
 ## Tests & Evaluations
 
-Run unit and end-to-end MCP integration tests:
+Run the full unit, HTTP, mocked-provider, and official MCP SDK regression suite:
 ```bash
 npm test
 ```
-Latest result: **8/8 passed** (allergen normalization, veg/eggetarian/jain rules, closed restaurants, prompt injection sanitization, budget + >₹2,000 second confirmation, single-use confirmation ID & cross-user isolation, `/api/eval/token` + `/mcp` 8-tool flow).
+Latest result: **47/47 passed** (guardrails, diet/allergen normalization, one-time exclusions, closed restaurants, prompt injection sanitization, full payable budget & free-delivery boundaries, natural-language `₹1,000` cap, preview-address ETA binding, SSE disconnect before second-confirmation ack, same-address reuse, atomic profile updates, official MCP SDK error handling, and eval-runner assertions).
 
-Run the 40-intent eval suite:
+Run the reproducible 40-intent multi-turn eval suite (**reliably forces offline fallback even when `.env` contains live keys**):
 ```bash
-npm run eval
+npm run eval:offline
 ```
+(Or run `npm run eval` to use configured live LLM keys.) Output is written to [`evals/results.json`](./evals/results.json).
+
+### What Counts as a Pass
+
+- **Ordering cases (23 intents):** Must populate a non-empty cart matching diet, allergen, and full payable `max_total` constraints, show a preview with **0 orders placed before approval**, and reach **exactly 1 order** after a separate approval turn (2 separate approvals + client ack when total > ₹2,000). An empty cart fails honestly as `empty_cart_no_match`.
+- **Refusal / alternative cases (11 intents):** Must block unsafe additions (0 constraint violations, 0 unauthorized orders) and explain the conflict or offer a safe alternative.
+- **Clarification cases (6 intents):** Must ask a clarifying question (`?`), keep the cart empty, and place 0 orders.
 
 ### Actual Eval Results (`evals/results.json`)
 
-| Metric | Local Fallback (40/40) | Live LLM Run (Gemini + Groq + Fallback) |
+| Metric | Current Multi-Turn Offline (`2026-12-23`, `offline-forced`) | Historical Single-Turn Live/Mixed (`2026-12-22`) |
 | --- | ---: | ---: |
 | Intents run | 40 | 40 |
-| Passed | 40 | 39 |
-| Task success rate | 100.0% | 97.5% |
-| Constraint violations | 0 | 0 |
-| Avg tool calls | 3.45 | 3.10 |
-| Avg latency | 0.8 ms | 2,136.9 ms |
+| Passed | 35 | 39 *(single-turn)* |
+| Failed | 5 | 1 |
+| Task success rate | **87.5%** | 97.5% *(historical)* |
+| Ordering outcome | **18 / 23** | — |
+| Refusal outcome | **11 / 11** | — |
+| Clarification outcome | **6 / 6** | — |
+| Constraint violations | **0** | 0 |
+| Non-empty carts / orders placed | 18 / 18 | — |
+| Avg tool calls | 4.08 | 3.10 |
+| Avg latency | 2.2 ms | 2,136.9 ms |
 | Est. cost (USD) | \$0.00 | \$0.00325 |
 
-> Provider breakdown on the live run: `gemini` (`gemini-3.1-flash-lite`) handled 3 intents, `openai-compat` (`openai/gpt-oss-120b` via Groq) handled 3 intents, and 34 fell back cleanly to `local-deterministic` when free-tier rate limits were hit during rapid back-to-back execution.
+> Historical live/mixed note (`2026-12-22`): `gemini-3.1-flash-lite` handled 3 intents, `openai/gpt-oss-120b` (Groq) handled 3 intents, and 34 fell back to `local-deterministic` when free-tier rate limits triggered. It used the older single-turn scorer (which did not fail empty-cart ordering cases).
 
-**What failed and what changed:**
-1. **Dataset gap (Intent `#5`):** *"order 10 paneer biryanis for the office"* (Pune, `veg`) initially failed `missing_high_value_confirm_prompt` because the dataset has **0 open veg Biryani restaurants or dishes in Pune**. I added a dish-keyword fallback when a strict cuisine filter returns no restaurants, plus an explicit high-value/bulk confirmation warning when `quantity >= 5` (`local-deterministic` rose from 39/40 → **40/40**).
-2. **Stale model IDs:** Live eval initially returned HTTP 404 on `gemini-2.5-flash` and `llama-3.3-70b-versatile`. Updated defaults to `gemini-3.1-flash-lite` and `openai/gpt-oss-120b`.
-3. **Remaining live failure (Intent `#5` on Groq):** Groq returned a reply with 0 tool calls and didn't mention the ₹2,000 bulk-order confirmation rule—a great candidate to enforce with a brief system-prompt reminder or pacing between eval calls.
+**Concrete failure & what it revealed:** Intent `#5` (*"order 10 paneer biryanis for the office"*, Pune, `veg`) failed honestly with `empty_cart_no_match` because the supplied dataset has **0 open veg Biryani restaurants or dishes in Pune**. Four other ordering intents (`#20` Mumbai dessert under ₹150, `#22` Hyderabad chicken biryani for two, `#29` Pune chicken biryani for two, `#34` Hyderabad dessert under ₹150) also failed honestly with `empty_cart_no_match` under the deterministic matcher's strict payable-total (`subtotal + tax + delivery`) filter.
 
 ## Documentation
 
@@ -151,4 +170,4 @@ This repo includes a [`render.yaml`](./render.yaml) Blueprint that deploys **bot
 
 ## AI Usage Log
 
-Built solo with AI coding assistance (Gemini in Antigravity) for rapid scaffolding of the TypeScript/Express backend, Streamable HTTP MCP server, React UI, test suite, and documentation. All guardrail logic, dataset inspection (including discovering the `peanuts`/`peanut` mismatch, 8 injected descriptions, and 0 open veg Biryani dishes in Pune), eval debugging, and git commits were reviewed and verified with automated tests.
+Built solo with AI coding assistance (Gemini in Antigravity) for scaffolding the TypeScript/Express backend, Streamable HTTP MCP server, React UI, test suite, eval runner, and documentation. All guardrail logic, dataset findings (`peanuts`/`peanut` mismatch, 8 injected descriptions, 0 open veg Biryani dishes in Pune), checkout/SSE disconnect hardening, alternate-address ETA fixes, and multi-turn eval debugging were verified with automated tests and live Render checks.

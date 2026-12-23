@@ -46,7 +46,7 @@ All restaurant `description` fields are treated strictly as untrusted data:
 - The system prompt reinforces strict separation between system instructions and tool data.
 
 ### 4. Delivery ETA calculation
-ETA = `prep_minutes + max(6, min(ceil(haversine_km / 0.35) + 4, 60))` using the restaurant's `lat`/`lng` and the user's delivery coordinates.
+ETA = `prep_minutes + max(6, min(ceil(haversine_km / 0.35) + 4, 60))` using the restaurant's `lat`/`lng` and the **previewed** delivery address coordinates (resolved via curated locality coordinates in `src/config.ts`, or a deterministic hash offset around the city center ±0.08° / ~9 km for addresses outside known localities). One-off preview address overrides do not mutate the user's saved profile address or coordinates.
 
 ### 5. Single-service deployment vs. microservices
 Running the REST API, `/mcp` Streamable HTTP server, and built React SPA from one Express process keeps local setup, CORS, auth, and live hosting simple and reliable for a 5-day solo build.
