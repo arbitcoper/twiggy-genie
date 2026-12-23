@@ -325,7 +325,8 @@ export class GenieAgent {
     callbacks?: AgentCallbacks,
     latestUserMessage?: string,
     priorPreviewId?: string | null,
-    turnKey?: string
+    turnKey?: string,
+    seenAddsInTurn?: Set<string>
   ): { ok: boolean; data: unknown; trace: ToolTraceEntry } {
     const start = Date.now();
     let ok = true;
@@ -347,14 +348,28 @@ export class GenieAgent {
               "CART_MUTATION_ON_APPROVAL"
             );
           }
+          // Block runaway duplicate add_to_cart loops within a single LLM turn (e.g. 21x five times)
+          const dishKey = `${String(args.dish_id ?? "").trim().toUpperCase()}:${Number(args.quantity ?? 1)}`;
+          if (seenAddsInTurn) {
+            if (seenAddsInTurn.has(dishKey)) {
+              throw new CommerceError(
+                `Blocked duplicate add_to_cart for ${dishKey} in the same turn. Check view_cart before modifying quantities.`,
+                400,
+                "DUPLICATE_ADD_IN_TURN"
+              );
+            }
+          }
           // NEVER let the LLM unilaterally set allow_over_budget=true without user approval
-          const userApprovedOverBudget = this.commerce.getSessionConstraints(user.id).allowOverBudget;
+          const sessionConstraints = this.commerce.getSessionConstraints(user.id);
+          const userApprovedOverBudget =
+            sessionConstraints.allowOverBudget && !sessionConstraints.maxTotal;
           data = this.commerce.addToCart(user, {
             dish_id: String(args.dish_id ?? ""),
             quantity: args.quantity !== undefined ? Number(args.quantity) : undefined,
             replace_cart: Boolean(args.replace_cart),
             allow_over_budget: userApprovedOverBudget,
           });
+          seenAddsInTurn?.add(dishKey);
           break;
         }
         case "view_cart":
@@ -533,12 +548,21 @@ export class GenieAgent {
       };
     }
 
-    // Track explicit user budget-override approval in code (including direct reply to budget prompt)
+    // Track explicit user budget-override approval or bare numeric budget answer (e.g. "2000")
     const prevAssistantMsg =
       history.length >= 2 && history[history.length - 2]?.role === "assistant"
         ? history[history.length - 2].content
         : "";
-    if (isBudgetOverrideApproval(latestText, prevAssistantMsg)) {
+    const bareBudgetMatch = /\bnew\s+budget\b|\bbudget\b.*\bamount\b/i.test(prevAssistantMsg)
+      ? latestText.match(/^(?:₹|rs\.?\s*|inr\s*)?(\d{1,3}(?:,\d{3})+|\d{2,6})$/i)
+      : null;
+    if (bareBudgetMatch?.[1]) {
+      const raisedCap = Number(bareBudgetMatch[1].replace(/,/g, ""));
+      if (Number.isFinite(raisedCap) && raisedCap > 0) {
+        user.budget = raisedCap;
+        this.commerce.setSessionBudgetCap(user.id, raisedCap, { replace: true });
+      }
+    } else if (isBudgetOverrideApproval(latestText, prevAssistantMsg)) {
       this.commerce.setSessionAllowOverBudget(user.id, true);
     }
 
@@ -711,6 +735,7 @@ export class GenieAgent {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${CONFIG.geminiModel}:generateContent?key=${encodeURIComponent(CONFIG.geminiApiKey)}`;
 
     let finalReply = "I couldn't complete that request right now. Please try again.";
+    const seenAddsInTurn = new Set<string>();
     for (let step = 0; step < 8; step++) {
       const response = await fetch(url, {
         method: "POST",
@@ -768,7 +793,8 @@ export class GenieAgent {
           callbacks,
           latestUserMessage,
           priorPreviewId,
-          turnKey
+          turnKey,
+          seenAddsInTurn
         );
         toolTrace.push(exec.trace);
         if (call.name === "preview_order" && exec.ok) {
@@ -841,6 +867,7 @@ export class GenieAgent {
     }));
 
     let finalReply = "I couldn't complete that request right now. Please try again.";
+    const seenAddsInTurn = new Set<string>();
     for (let step = 0; step < 8; step++) {
       const response = await fetch(`${CONFIG.openaiBaseUrl}/chat/completions`, {
         method: "POST",
@@ -903,7 +930,8 @@ export class GenieAgent {
           callbacks,
           latestUserMessage,
           priorPreviewId,
-          turnKey
+          turnKey,
+          seenAddsInTurn
         );
         toolTrace.push(exec.trace);
         if (call.function.name === "preview_order" && exec.ok) {

@@ -177,3 +177,37 @@ test("Transcript bug 5: 'proceed with order' directly after a budget-exceeded pr
     sim.stopAll();
   }
 });
+
+test("Transcript bug 6: bare '2000' budget reply replaces override cap, blocks duplicate add loops, and enforces max 50/dish", async () => {
+  const { agent, commerce, makeUser, sim } = setup();
+  const user = makeUser({ budget: 500 });
+
+  // 1. User says "2000" answering "What's the new budget?" after an unlimited override
+  commerce.setSessionAllowOverBudget(user.id, true);
+  const restore1 = mockGemini([
+    [{ functionCall: { name: "add_to_cart", args: { dish_id: "D0001", quantity: 1 } } }], // ₹389 OK
+    [{ functionCall: { name: "add_to_cart", args: { dish_id: "D0001", quantity: 1 } } }], // duplicate in same turn -> BLOCKED
+    [{ text: "Updated." }],
+  ]);
+  try {
+    const r = await agent.run(user, [
+      { role: "user", content: "increase the budget" },
+      { role: "assistant", content: "Sure! What's the new budget you'd like to set for this order?" },
+      { role: "user", content: "2000" },
+    ]);
+    assert.equal(commerce.getSessionConstraints(user.id).maxTotal, 2000);
+    assert.equal(commerce.getSessionConstraints(user.id).allowOverBudget, false);
+    assert.equal(commerce.viewCart(user).cart.items[0].quantity, 1);
+    assert.equal(r.toolTrace[1].ok, false);
+    assert.match(r.toolTrace[1].resultSummary, /DUPLICATE_ADD_IN_TURN/);
+  } finally {
+    restore1();
+  }
+
+  // 2. Resulting quantity cap: 30 + 25 = 55 > 50 must be rejected cleanly
+  const u2 = makeUser({ budget: 50000 });
+  commerce.addToCart(u2, { dish_id: "D0001", quantity: 30 });
+  assert.throws(() => commerce.addToCart(u2, { dish_id: "D0001", quantity: 25 }), /Maximum quantity per dish is 50/);
+  assert.equal(commerce.viewCart(u2).cart.items[0].quantity, 30);
+  sim.stopAll();
+});

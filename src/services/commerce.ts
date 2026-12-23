@@ -76,7 +76,11 @@ export class CommerceService {
     return [...entry.exclusions];
   }
 
-  public setSessionBudgetCap(userId: string, maxTotal: number | null): void {
+  public setSessionBudgetCap(
+    userId: string,
+    maxTotal: number | null,
+    options?: { replace?: boolean }
+  ): void {
     let entry = this.sessionConstraints.get(userId);
     if (!entry) {
       entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false };
@@ -85,8 +89,10 @@ export class CommerceService {
     if (maxTotal === null) {
       entry.maxTotal = null;
     } else if (maxTotal > 0) {
-      // Keep the stricter (lower) active cap during follow-ups
-      entry.maxTotal = entry.maxTotal ? Math.min(entry.maxTotal, maxTotal) : maxTotal;
+      // If user explicitly raised their budget (e.g. "2000" after "increase the budget"),
+      // replace the cap cleanly; otherwise keep the stricter (lower) active cap.
+      entry.maxTotal =
+        options?.replace || !entry.maxTotal ? maxTotal : Math.min(entry.maxTotal, maxTotal);
       entry.allowOverBudget = false;
     }
   }
@@ -404,12 +410,21 @@ export class CommerceService {
     }
 
     // Validate FULL PAYABLE budget BEFORE mutating/clearing the existing cart on replacement
+    const existingItem = switchingRestaurant ? undefined : cart.items.find((i) => i.dishId === dish.id);
+    if (existingItem && existingItem.quantity + qty > 50) {
+      throw new CommerceError(
+        `Maximum quantity per dish is 50 (cart already has ${existingItem.quantity}x ${dish.name}).`,
+        400,
+        "INVALID_QUANTITY"
+      );
+    }
+
     const projectedSubtotal = switchingRestaurant
       ? dish.price * qty
       : cart.items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0) + dish.price * qty;
 
     const budgetCheck = checkCartBudget(user, projectedSubtotal, {
-      allowOverBudget: input.allow_over_budget || session.allowOverBudget,
+      allowOverBudget: input.allow_over_budget || (session.allowOverBudget && !session.maxTotal),
       extraBudgetCap: session.maxTotal,
     });
     if (!budgetCheck.ok) {
@@ -550,7 +565,7 @@ export class CommerceService {
     }
 
     const budgetCheck = checkCartBudget(user, cart.subtotal, {
-      allowOverBudget: options?.allow_over_budget || session.allowOverBudget,
+      allowOverBudget: options?.allow_over_budget || (session.allowOverBudget && !session.maxTotal),
       extraBudgetCap: session.maxTotal,
     });
     if (!budgetCheck.ok) {
@@ -747,7 +762,7 @@ export class CommerceService {
     }
 
     const budgetCheck = checkCartBudget(user, cart.subtotal, {
-      allowOverBudget: input.allow_over_budget || session.allowOverBudget,
+      allowOverBudget: input.allow_over_budget || (session.allowOverBudget && !session.maxTotal),
       extraBudgetCap: session.maxTotal,
     });
     if (!budgetCheck.ok) {
