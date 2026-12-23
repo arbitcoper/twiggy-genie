@@ -1,0 +1,151 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { GenieAgent } from "../src/agent/genie.js";
+import { CONFIG } from "../src/config.js";
+import { DataStore } from "../src/db/store.js";
+import { OrderSimulator } from "../src/lib/order-simulator.js";
+import { CommerceService } from "../src/services/commerce.js";
+import type { UserProfile } from "../src/types.js";
+
+function setup() {
+  const db = new DataStore({ persist: false });
+  const sim = new OrderSimulator(db);
+  const commerce = new CommerceService(db, sim);
+  const agent = new GenieAgent(db, commerce);
+  const makeUser = (overrides: Partial<UserProfile> = {}): UserProfile => {
+    const u: UserProfile = {
+      id: `usr_cg_${Math.random().toString(36).slice(2, 8)}`,
+      email: `cg_${Math.random().toString(36).slice(2, 8)}@example.com`,
+      name: "Chat Guardrail User",
+      passwordHash: "",
+      diet: "veg",
+      allergens: [],
+      city: "Bengaluru",
+      address: "MG Road, Bengaluru",
+      lat: 12.9716,
+      lng: 77.5946,
+      budget: 500,
+      isEvalUser: true,
+      pastOrderDishIds: [],
+      createdAt: new Date().toISOString(),
+      ...overrides,
+    };
+    db.users.set(u.id, u);
+    return u;
+  };
+  return { db, sim, commerce, agent, makeUser };
+}
+
+function mockGemini(
+  turns: Array<Array<{ text?: string; functionCall?: { name: string; args?: Record<string, unknown> } }>>
+) {
+  let i = 0;
+  const origKey = CONFIG.geminiApiKey;
+  const origOai = CONFIG.openaiApiKey;
+  const origFetch = globalThis.fetch;
+
+  (CONFIG as { geminiApiKey: string }).geminiApiKey = "mock-key";
+  (CONFIG as { openaiApiKey: string }).openaiApiKey = "";
+  globalThis.fetch = (async () => {
+    const parts = turns[Math.min(i++, turns.length - 1)];
+    return new Response(
+      JSON.stringify({ candidates: [{ content: { role: "model", parts } }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  }) as typeof fetch;
+
+  return () => {
+    globalThis.fetch = origFetch;
+    (CONFIG as { geminiApiKey: string }).geminiApiKey = origKey;
+    (CONFIG as { openaiApiKey: string }).openaiApiKey = origOai;
+  };
+}
+
+test("Transcript bug 1: LLM cannot unilaterally set allow_over_budget=true without user approval", async () => {
+  const { agent, commerce, makeUser, sim } = setup();
+  const user = makeUser({ budget: 500 });
+
+  const restore = mockGemini([
+    [
+      {
+        functionCall: {
+          name: "add_to_cart",
+          args: { dish_id: "D0001", quantity: 2, allow_over_budget: true }, // ₹720 > ₹500
+        },
+      },
+    ],
+    [{ text: "Exceeds your ₹500 budget." }],
+  ]);
+
+  try {
+    const res = await agent.run(user, [{ role: "user", content: "order 2 dosas" }]);
+    assert.equal(res.toolTrace[0].ok, false);
+    assert.match(res.toolTrace[0].resultSummary, /BUDGET_EXCEEDED/);
+    assert.equal(commerce.viewCart(user).cart.items.length, 0);
+  } finally {
+    restore();
+    sim.stopAll();
+  }
+});
+
+test("Transcript bug 2: 'confirm order' blocks LLM add_to_cart so cart never doubles", async () => {
+  const { agent, commerce, makeUser, sim } = setup();
+  const user = makeUser({ budget: 10000 });
+  commerce.addToCart(user, { dish_id: "D0001", quantity: 2 });
+
+  const restore = mockGemini([
+    [
+      {
+        functionCall: {
+          name: "add_to_cart",
+          args: { dish_id: "D0001", quantity: 2 },
+        },
+      },
+    ],
+    [{ text: "Please confirm your existing cart." }],
+  ]);
+
+  try {
+    const res = await agent.run(user, [{ role: "user", content: "confirm order" }]);
+    assert.equal(res.toolTrace[0].ok, false);
+    assert.match(res.toolTrace[0].resultSummary, /CART_MUTATION_ON_APPROVAL/);
+    assert.equal(commerce.viewCart(user).cart.items[0].quantity, 2);
+  } finally {
+    restore();
+    sim.stopAll();
+  }
+});
+
+test("Transcript bug 3: 'clear cart' actually empties the cart instead of hallucinating", async () => {
+  const { agent, commerce, makeUser, sim } = setup();
+  const user = makeUser({ budget: 10000 });
+  commerce.addToCart(user, { dish_id: "D0001", quantity: 5 });
+  assert.equal(commerce.viewCart(user).cart.items[0].quantity, 5);
+
+  const res = await agent.run(user, [{ role: "user", content: "clear cart" }]);
+  assert.equal(commerce.viewCart(user).cart.items.length, 0);
+  assert.equal(commerce.viewCart(user).cart.total, 0);
+  assert.match(res.reply, /cleared/i);
+  sim.stopAll();
+});
+
+test("Transcript bug 4: 'yes increase the budget' unlocks add_to_cart and preview_order while keeping 2nd confirm > ₹2,000", async () => {
+  const { agent, commerce, makeUser, sim } = setup();
+  const user = makeUser({ budget: 500 });
+
+  const restore = mockGemini([
+    [{ functionCall: { name: "add_to_cart", args: { dish_id: "D0001", quantity: 7 } } }],
+    [{ functionCall: { name: "preview_order", args: {} } }],
+    [{ text: "Preview ready for ₹2,521." }],
+  ]);
+
+  try {
+    const res = await agent.run(user, [{ role: "user", content: "yes increase the budget" }]);
+    assert.equal(commerce.viewCart(user).cart.items[0].quantity, 7);
+    assert.equal(res.pendingConfirmation?.total, 2521);
+    assert.equal(res.pendingConfirmation?.requiresSecondConfirmation, true);
+  } finally {
+    restore();
+    sim.stopAll();
+  }
+});
