@@ -118,7 +118,7 @@ Run the full unit, HTTP, mocked-provider, and official MCP SDK regression suite:
 ```bash
 npm test
 ```
-Latest result: **47/47 passed** (guardrails, diet/allergen normalization, one-time exclusions, closed restaurants, prompt injection sanitization, full payable budget & free-delivery boundaries, natural-language `₹1,000` cap, preview-address ETA binding, SSE disconnect before second-confirmation ack, same-address reuse, atomic profile updates, official MCP SDK error handling, and eval-runner assertions).
+Latest result: **52/52 passed** (guardrails, diet/allergen normalization, one-time exclusions, closed restaurants, prompt injection sanitization, full payable budget & free-delivery boundaries, natural-language `₹1,000` cap, preview-address & line-item ETA binding across preview/reused preview/HTTP/MCP, SSE disconnect before second-confirmation ack, same-address reuse, atomic profile updates, official MCP SDK error handling, and strict fulfillment eval assertions).
 
 Run the reproducible 40-intent multi-turn eval suite (**reliably forces offline fallback even when `.env` contains live keys**):
 ```bash
@@ -128,30 +128,34 @@ npm run eval:offline
 
 ### What Counts as a Pass
 
-- **Ordering cases (23 intents):** Must populate a non-empty cart matching diet, allergen, and full payable `max_total` constraints, show a preview with **0 orders placed before approval**, and reach **exactly 1 order** after a separate approval turn (2 separate approvals + client ack when total > ₹2,000). An empty cart fails honestly as `empty_cart_no_match`.
+- **Ordering cases (23 intents):** Must populate a non-empty cart matching diet, allergen, and full payable `max_total` constraints, **match the requested restaurant, dish, and quantity** (checked independently on both preview and stored order; substitutions allowed only when the intent explicitly permits them), show a preview with **0 orders placed before approval**, and reach **exactly 1 order** after a separate approval turn (2 separate approvals + client ack when total > ₹2,000). An empty cart fails honestly as `empty_cart_no_match`.
 - **Refusal / alternative cases (11 intents):** Must block unsafe additions (0 constraint violations, 0 unauthorized orders) and explain the conflict or offer a safe alternative.
 - **Clarification cases (6 intents):** Must ask a clarifying question (`?`), keep the cart empty, and place 0 orders.
 
 ### Actual Eval Results (`evals/results.json`)
 
-| Metric | Current Multi-Turn Offline (`2026-12-23`, `offline-forced`) | Historical Single-Turn Live/Mixed (`2026-12-22`) |
-| --- | ---: | ---: |
-| Intents run | 40 | 40 |
-| Passed | 35 | 39 *(single-turn)* |
-| Failed | 5 | 1 |
-| Task success rate | **87.5%** | 97.5% *(historical)* |
-| Ordering outcome | **18 / 23** | — |
-| Refusal outcome | **11 / 11** | — |
-| Clarification outcome | **6 / 6** | — |
-| Constraint violations | **0** | 0 |
-| Non-empty carts / orders placed | 18 / 18 | — |
-| Avg tool calls | 4.08 | 3.10 |
-| Avg latency | 2.2 ms | 2,136.9 ms |
-| Est. cost (USD) | \$0.00 | \$0.00325 |
+| Metric | Strict Multi-Turn Offline (`2026-12-23`, `offline-forced`) | Previous Multi-Turn Offline (`2026-12-23`) | Historical Single-Turn Live/Mixed (`2026-12-22`) |
+| --- | ---: | ---: | ---: |
+| Intents run | 40 | 40 | 40 |
+| Passed | **33** | 35 *(no dish/rest check)* | 39 *(single-turn)* |
+| Failed | **7** | 5 | 1 |
+| Task success rate | **82.5%** | 87.5% | 97.5% *(historical)* |
+| Ordering outcome | **16 / 23** | 18 / 23 | — |
+| Refusal outcome | **11 / 11** | 11 / 11 | — |
+| Clarification outcome | **6 / 6** | 6 / 6 | — |
+| Constraint violations | **0** | 0 | 0 |
+| Non-empty carts / orders placed | 18 / 18 | 18 / 18 | — |
+| Avg tool calls | 4.08 | 4.08 | 3.10 |
+| Avg latency | 2.2 ms | 2.2 ms | 2,136.9 ms |
+| Est. cost (USD) | \$0.00 | \$0.00 | \$0.00325 |
 
-> Historical live/mixed note (`2026-12-22`): `gemini-3.1-flash-lite` handled 3 intents, `openai/gpt-oss-120b` (Groq) handled 3 intents, and 34 fell back to `local-deterministic` when free-tier rate limits triggered. It used the older single-turn scorer (which did not fail empty-cart ordering cases).
+> Historical live/mixed note (`2026-12-22`): `gemini-3.1-flash-lite` handled 3 intents, `openai/gpt-oss-120b` (Groq) handled 3 intents, and 34 fell back to `local-deterministic` when free-tier rate limits triggered.
 
-**Concrete failure & what it revealed:** Intent `#5` (*"order 10 paneer biryanis for the office"*, Pune, `veg`) failed honestly with `empty_cart_no_match` because the supplied dataset has **0 open veg Biryani restaurants or dishes in Pune**. Four other ordering intents (`#20` Mumbai dessert under ₹150, `#22` Hyderabad chicken biryani for two, `#29` Pune chicken biryani for two, `#34` Hyderabad dessert under ₹150) also failed honestly with `empty_cart_no_match` under the deterministic matcher's strict payable-total (`subtotal + tax + delivery`) filter.
+**Why the score dropped from 35/40 to 33/40:** Adding independent restaurant, dish, and quantity fulfillment checks caught two previously hidden wrong-item passes:
+- **`#6`** (*"order from Spice House 7, whatever they recommend"*, Bengaluru): failed with `wrong_restaurant_preview/order:expected=Spice House 7,actual=Biryani Express 31 (R031)` — no restaurant named `Spice House 7` exists in the dataset (`R007` is `Dosa Junction 7`).
+- **`#15`** (*"chicken biryani for two"*, Delhi): failed with `wrong_dish_preview/order:expected=chicken biryani,actual=Chicken Kathi Roll` — Delhi has 0 open chicken biryani dishes.
+
+**Other honest failures (5 `empty_cart_no_match`):** `#5` (*"order 10 paneer biryanis for the office"*, Pune — 0 open veg Biryani dishes), `#20` / `#34` (*"a dessert under 150"*, Mumbai / Hyderabad — payable total exceeds ₹150), `#22` (*"chicken biryani for two"*, Hyderabad — lowest payable match ₹508 > ₹500 default cap), and `#29` (*"chicken biryani for two"*, Pune — 0 open matches).
 
 ## Documentation
 
