@@ -1239,6 +1239,35 @@ export class GenieAgent {
       );
     }
 
+    // 5c. Ambiguous quantity-adjustment request (e.g. "adjust the quantity") with existing cart:
+    // NEVER fall through to searching other restaurants and replacing the cart with Fruit Custard!
+    if (
+      /\b(adjust|change|reduce|lower|update|decrease|smaller)\s+(?:the\s+|my\s+)?(?:quantity|qty|count|servings?|pieces?)\b|\bfit\s+(?:within|in|under)\s+(?:the\s+|my\s+)?budget\b/i.test(
+        lower
+      ) &&
+      currentCart.items.length > 0
+    ) {
+      const item = currentCart.items[0];
+      const fullItem = this.db.getOrCreateCart(user.id).items.find((i) => i.dishId === item.dishId);
+      let maxFittingQty = 0;
+      if (fullItem && effectiveMaxCap) {
+        for (let q = 1; q <= 50; q++) {
+          if (computePayableTotal(fullItem.unitPrice * q).total <= effectiveMaxCap) {
+            maxFittingQty = q;
+          } else {
+            break;
+          }
+        }
+      }
+      const hint =
+        maxFittingQty > 0 && effectiveMaxCap
+          ? ` Up to **${maxFittingQty}x ${item.dishName}** fits within your **₹${effectiveMaxCap.toLocaleString("en-IN")}** budget.`
+          : "";
+      return finish(
+        `Your cart still has **${item.quantity}x ${item.dishName}** (total **₹${currentCart.total}**). What exact quantity would you like?${hint}`
+      );
+    }
+
     // 6. Less-spicy swap against existing cart item
     if (/(less spicy|milder|not (?:too |so )?spicy|swap.*spicy)/i.test(lower) && currentCart.items.length > 0 && currentCart.restaurantId) {
       const targetItem = currentCart.items[0];

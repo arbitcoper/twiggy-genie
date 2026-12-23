@@ -211,3 +211,29 @@ test("Transcript bug 6: bare '2000' budget reply replaces override cap, blocks d
   assert.equal(commerce.viewCart(u2).cart.items[0].quantity, 30);
   sim.stopAll();
 });
+
+test("Transcript bug 7: 'adjust the quantity' keeps existing cart and never replaces with Fruit Custard", async () => {
+  const { agent, commerce, makeUser, sim } = setup();
+  const user = makeUser({ budget: 2400 });
+  commerce.addToCart(user, { dish_id: "D0001", quantity: 5 }); // ₹1,801 payable
+
+  const origGem = CONFIG.geminiApiKey;
+  const origOai = CONFIG.openaiApiKey;
+  try {
+    (CONFIG as { geminiApiKey: string }).geminiApiKey = "";
+    (CONFIG as { openaiApiKey: string }).openaiApiKey = "";
+
+    const res = await agent.run(user, [{ role: "user", content: "adjust the quantity" }]);
+    const cart = commerce.viewCart(user).cart;
+    assert.equal(cart.items.length, 1);
+    assert.equal(cart.items[0].dishId, "D0001");
+    assert.equal(cart.items[0].quantity, 5);
+    assert.match(res.reply, /What exact quantity/i);
+    assert.match(res.reply, /Mysore Masala Dosa/i);
+    assert.equal(/Fruit Custard/i.test(res.reply), false);
+  } finally {
+    (CONFIG as { geminiApiKey: string }).geminiApiKey = origGem;
+    (CONFIG as { openaiApiKey: string }).openaiApiKey = origOai;
+    sim.stopAll();
+  }
+});
