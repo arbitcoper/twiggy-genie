@@ -685,6 +685,81 @@ export class GenieAgent {
       // as long as the preview was not superseded by a different address. Then guarantee the
       // user-facing response ACTUALLY contains the payable amount and explicit
       // second-confirmation action + card.
+      // If a valid, already-presented preview received an unambiguous approval during this turn
+      // (including Hinglish "haa" / "haan") and the model only called preview_order (never calling
+      // place_order), complete checkout server-side through the exact same guarded place_order path.
+      const placeAttemptedAlready = res.toolTrace.some((t) => t.tool === "place_order");
+      const cartMutatedInTurn = res.toolTrace.some(
+        (t) => (t.tool === "add_to_cart" || t.tool === "set_cart_item_quantity") && t.ok
+      );
+      if (
+        priorPreviewId &&
+        !placeAttemptedAlready &&
+        !cartMutatedInTurn &&
+        isUnambiguousApproval(latestText)
+      ) {
+        const conf = this.db.confirmations.get(priorPreviewId);
+        if (conf && !conf.used && conf.presented) {
+          const canPlaceSingleStep = !conf.requiresSecondConfirmation;
+          const canPlaceSecondStep =
+            conf.requiresSecondConfirmation &&
+            conf.approvalStage >= 1 &&
+            conf.secondPromptPresented &&
+            conf.firstApprovalTurnKey !== turnKey;
+
+          if (canPlaceSingleStep || canPlaceSecondStep) {
+            const placeExec = this.executeTool(
+              user,
+              "place_order",
+              {
+                confirmation_id: conf.confirmationId,
+                ...(canPlaceSecondStep && conf.secondConfirmationId
+                  ? { second_confirmation_id: conf.secondConfirmationId }
+                  : {}),
+              },
+              wrappedCallbacks,
+              latestText,
+              priorPreviewId,
+              turnKey
+            );
+            res.toolTrace.push(placeExec.trace);
+            if (placeExec.ok) {
+              const placed = placeExec.data as {
+                order: {
+                  orderId: string;
+                  restaurantName: string;
+                  items: Array<{ quantity: number; dishName: string; lineTotal: number }>;
+                  subtotal: number;
+                  tax: number;
+                  deliveryFee: number;
+                  total: number;
+                  estimatedEtaMinutes: number;
+                  deliveryAddress: string;
+                };
+              };
+              const o = placed.order;
+              const itemSummary = o.items
+                .map((i) => `${i.quantity}x ${i.dishName}`)
+                .join(", ");
+              res.pendingConfirmation = null;
+              res.reply =
+                `Order placed! **${o.orderId}**\n\n` +
+                `- **Restaurant:** ${o.restaurantName}\n` +
+                `- **Items:** ${itemSummary}\n` +
+                `- **Base/subtotal:** ₹${o.subtotal} · Tax (5%): ₹${o.tax} · Delivery: ${o.deliveryFee === 0 ? "FREE" : `₹${o.deliveryFee}`}\n` +
+                `- **Payable total:** **₹${o.total}**\n` +
+                `- **ETA:** ~${o.estimatedEtaMinutes} min\n` +
+                `- **Delivering to:** ${o.deliveryAddress}`;
+            } else {
+              const errMsg =
+                (placeExec.data as { error?: string })?.error ??
+                placeExec.trace.resultSummary;
+              res.reply = `⚠️ **Order was NOT placed.** ${errMsg}`;
+            }
+          }
+        }
+      }
+
       if (priorPreviewId) {
         const conf = this.db.confirmations.get(priorPreviewId);
         if (conf && !conf.used && conf.requiresSecondConfirmation) {
@@ -1175,7 +1250,11 @@ export class GenieAgent {
     }
 
     // 2a. Preview-only request for existing cart (never search/add food or place order!)
-    if (/\b(order\s+preview|preview\s+(my\s+|the\s+)?(?:existing\s+)?(?:order|cart)|show\s+(?:me\s+)?(?:the\s+)?preview)\b/i.test(lower)) {
+    if (
+      /\b(order\s+preview|preview\s+(?:my\s+|the\s+)?(?:current\s+|existing\s+)?(?:order|cart)|show\s+(?:me\s+)?(?:a\s+|the\s+)?(?:order\s+)?preview(?:\s+of\s+(?:my\s+|the\s+)?(?:current\s+|existing\s+)?(?:order|cart))?)\b/i.test(
+        lower
+      )
+    ) {
       const prevExec = this.executeTool(user, "preview_order", {}, callbacks, latest);
       toolTrace.push(prevExec.trace);
       if (!prevExec.ok) return finish((prevExec.data as { error: string }).error);
@@ -1207,6 +1286,79 @@ export class GenieAgent {
           : `- Payable total: **₹${p.total}** (incl. tax & delivery)`;
       return finish(
         `Here's your order preview:\n${lines}\n\n${priceLine}\n- Delivering to: **${p.delivery_address}** (ETA ~${p.estimated_eta_minutes} min)\n- Confirmation ID: \`${p.confirmation_id}\`${secondNote}\n\nI haven't placed the order yet. Would you like to confirm?`
+      );
+    }
+
+    // 2a-bis. Read-only browse / suggestion requests (e.g. "Show me 5 vegetarian options with price and ETA in a table. Do not modify my cart.")
+    const explicitlyNoCartChange =
+      /\b(do\s+not|don'?t)\s+(modify|change|touch|edit|alter|update)\s+(?:my\s+|the\s+)?cart\b|\bwithout\s+(changing|modifying|touching)\s+(?:anything|my\s+cart|the\s+cart)\b/i.test(
+        lower
+      );
+    const isBrowseOptionsRequest =
+      /\b(show|list|suggest|give|recommend)\s+(?:me\s+)?(?:\d+\s+)?(?:[a-z-]+\s+){0,4}(options?|suggestions?|dishes?|items?|meals?)\b/i.test(
+        lower
+      ) && !/\b(add|put|replace|place|buy|confirm|checkout|swap|make\s+it)\b/i.test(lower);
+    if (explicitlyNoCartChange || isBrowseOptionsRequest) {
+      const countMatch = lower.match(/\b(?:show|list|suggest|give|recommend)\s+(?:me\s+)?(\d{1,2})\b/);
+      const limit = Math.min(Math.max(countMatch ? Number(countMatch[1]) : 5, 1), 10);
+      const searchExec = this.executeTool(
+        user,
+        "search_restaurants",
+        {
+          city: user.city,
+          veg: /\b(veg|vegetarian|jain)\b/i.test(lower) ? true : undefined,
+          limit: 10,
+        },
+        callbacks,
+        latest
+      );
+      toolTrace.push(searchExec.trace);
+      const restaurants = (searchExec.data as { restaurants?: Array<{ id: string; name: string; eta_minutes: number }> })?.restaurants ?? [];
+      const rows: Array<{ restaurant: string; dish: string; price: number; eta: number }> = [];
+      for (const rest of restaurants) {
+        if (rows.length >= limit) break;
+        const menuExec = this.executeTool(
+          user,
+          "get_menu",
+          {
+            restaurant_id: rest.id,
+            veg: /\b(veg|vegetarian|jain)\b/i.test(lower) ? true : undefined,
+            safe_only: true,
+          },
+          callbacks,
+          latest
+        );
+        toolTrace.push(menuExec.trace);
+        const dishes =
+          (menuExec.data as { dishes?: Array<{ name: string; price: number; eta_minutes?: number; safe?: boolean }> })
+            ?.dishes ?? [];
+        for (const d of dishes) {
+          if (rows.length >= limit) break;
+          if (d.safe === false) continue;
+          rows.push({
+            restaurant: rest.name,
+            dish: d.name,
+            price: d.price,
+            eta: d.eta_minutes ?? rest.eta_minutes,
+          });
+        }
+      }
+      // Preserve any active presented confirmation untouched
+      const existingConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
+      if (existingConf) pendingConfirmation = existingConf;
+
+      if (rows.length === 0) {
+        return finish(
+          `I couldn't find matching options in ${user.city} right now. Your cart was not modified.`
+        );
+      }
+      const table = [
+        "| Restaurant | Dish | Base Price | ETA |",
+        "| --- | --- | --- | --- |",
+        ...rows.map((r) => `| ${r.restaurant} | ${r.dish} | ₹${r.price} | ~${r.eta} min |`),
+      ].join("\n");
+      return finish(
+        `Here are ${rows.length} option(s) in ${user.city} (your cart was not modified):\n\n${table}\n\n*Note: 5% tax and ₹29 delivery apply per order (free delivery ≥ ₹499).*`
       );
     }
 
