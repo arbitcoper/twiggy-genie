@@ -10,7 +10,7 @@ AI-powered food ordering assistant for India AI Open 2026 (AI Engineer, Build ·
 Twiggy Genie combines:
 1. **Twiggy Commerce API** seeded with the official 120 restaurants (`R001`–`R120`) and 3,000 dishes (`D0001`–`D3000`).
 2. **Remote Streamable HTTP MCP server** at `/mcp` with per-user Bearer authentication and all 8 exact typed tools (`inputSchema` + `outputSchema`).
-3. **Genie Web App** (`web/`) with streaming chat, collapsible MCP tool-call trace (G1), preference memory from past orders (G2), live cart sync, and real-time SSE order tracking in the **Orders** panel (G3).
+3. **Genie Web App** (`web/`) with streaming chat, collapsible MCP tool-call trace (G1), preference memory from past orders (G2), live cart sync, and real-time SSE order tracking pushed into **both the chat** (in-place tracking cards) and the **Orders** panel (G3).
 
 ## Quick Start
 
@@ -102,7 +102,7 @@ All 8 tools publish both `inputSchema` and `outputSchema`. Expected errors (e.g.
 - [x] **M6 Evals** — Reproducible multi-turn eval runner across all 40 supplied intents (`npm run eval:offline` forces deterministic offline fallback even when `.env` has live keys).
 - [x] **G1 Streaming + Tool Trace** — SSE token streaming and collapsible per-tool cards in the web UI.
 - [x] **G2 Preference Memory** — Tracks `pastOrderDishIds` and feeds them into the Genie system prompt.
-- [x] **G3 Live Order Tracking** — Real-time SSE updates pushed to the **Orders** panel via `/api/orders/stream/live`.
+- [x] **G3 Live Order Tracking** — Real-time SSE updates pushed via `/api/orders/stream/live` to both the **Orders** panel and in-place **chat tracking cards** (one card per placed/tracked order, fed from shared order state, duplicate/stale-safe, reconnect reconciliation, kept out of model history).
 
 ## ETA Approximation
 
@@ -118,7 +118,7 @@ Run the full unit, HTTP, mocked-provider, and official MCP SDK regression suite:
 ```bash
 npm test
 ```
-Latest result: **52/52 passed** (guardrails, diet/allergen normalization, one-time exclusions, closed restaurants, prompt injection sanitization, full payable budget & free-delivery boundaries, natural-language `₹1,000` cap, preview-address & line-item ETA binding across preview/reused preview/HTTP/MCP, SSE disconnect before second-confirmation ack, same-address reuse, atomic profile updates, official MCP SDK error handling, and strict fulfillment eval assertions).
+Latest result: **65/65 passed** (guardrails, diet/allergen normalization, one-time exclusions, closed restaurants, prompt injection sanitization, full payable budget & free-delivery boundaries, natural-language `₹1,000` cap, preview-address & line-item ETA binding across preview/reused preview/HTTP/MCP, SSE disconnect before second-confirmation ack, same-address reuse, atomic profile updates, official MCP SDK error handling, strict fulfillment eval assertions, chat transcript guardrail fixes, and G3 live SSE chat + Orders panel tracking).
 
 Run the reproducible 40-intent multi-turn eval suite (**reliably forces offline fallback even when `.env` contains live keys**):
 ```bash
