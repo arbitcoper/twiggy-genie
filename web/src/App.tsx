@@ -34,13 +34,16 @@ const QUICK_PROMPTS = [
 ];
 
 function renderInlineTokens(text: string) {
-  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*)/g);
   return tokens.map((tok, i) => {
     if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
       return <strong key={i}>{tok.slice(2, -2)}</strong>;
     }
     if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
       return <code key={i}>{tok.slice(1, -1)}</code>;
+    }
+    if (tok.startsWith("*") && tok.endsWith("*") && tok.length > 2) {
+      return <em key={i}>{tok.slice(1, -1)}</em>;
     }
     return tok;
   });

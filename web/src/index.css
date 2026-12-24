@@ -353,7 +353,8 @@ input, select, textarea {
 .md-table {
   width: max-content;
   min-width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 13px;
   line-height: 1.4;
 }
@@ -361,7 +362,7 @@ input, select, textarea {
 .md-table thead th {
   position: sticky;
   top: 0;
-  z-index: 1;
+  z-index: 2;
   background: var(--surface-muted);
   color: var(--text);
   font-weight: 700;
