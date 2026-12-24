@@ -163,6 +163,24 @@ input, select, textarea {
   cursor: not-allowed;
 }
 
+.btn-stop {
+  border: 1px solid #fca5a5;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-weight: 600;
+  font-size: 14px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.btn-stop:hover {
+  background: #fecaca;
+}
+
 .btn-ghost {
   border: 1px solid var(--border);
   background: var(--surface);

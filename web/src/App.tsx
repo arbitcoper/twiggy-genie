@@ -10,6 +10,7 @@ import {
   Settings,
   ShoppingBag,
   Sparkles,
+  Square,
   Trash2,
   Utensils,
 } from "lucide-react";
@@ -230,6 +231,12 @@ export default function App() {
   const [profileOpen, setProfileOpen] = useState(false);
   const [secondConfirmedIds, setSecondConfirmedIds] = useState<Record<string, boolean>>({});
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const activeTurnRef = useRef<{
+    turnId: string;
+    assistantId: string;
+    controller: AbortController;
+  } | null>(null);
 
   useEffect(() => {
     const token = getToken();
@@ -349,6 +356,12 @@ export default function App() {
   }
 
   function handleLogout() {
+    if (activeTurnRef.current) {
+      const { turnId, controller } = activeTurnRef.current;
+      activeTurnRef.current = null;
+      controller.abort();
+      void api.stopChat(turnId).catch(() => {});
+    }
     setToken(null);
     setUser(null);
     setMessages([]);
@@ -356,6 +369,50 @@ export default function App() {
     setOrders([]);
     setTrackedChatOrders([]);
     setSecondConfirmedIds({});
+    setSending(false);
+  }
+
+  function applyStoppedOutcome(
+    assistantId: string,
+    committedOrderIds: string[],
+    rolledBack: boolean
+  ) {
+    if (committedOrderIds.length > 0) {
+      setTrackedChatOrders((prev) =>
+        committedOrderIds.reduce((acc, id) => registerTrackedOrder(acc, id, assistantId), prev)
+      );
+      setSideTab("orders");
+    }
+    const text =
+      committedOrderIds.length > 0
+        ? `Stopped. Note: Order ${committedOrderIds.map((id) => `\`${id}\``).join(", ")} had already been placed before stopping — you can cancel it from the Orders panel.`
+        : rolledBack
+          ? "Stopped — changes from this turn were reverted."
+          : "Stopped.";
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === assistantId
+          ? { ...m, content: text, pendingConfirmation: null, toolTrace: [] }
+          : m
+      )
+    );
+    setSending(false);
+    inputRef.current?.focus();
+  }
+
+  async function handleStop() {
+    const active = activeTurnRef.current;
+    if (!active) return;
+    activeTurnRef.current = null;
+    active.controller.abort();
+    try {
+      const res = await api.stopChat(active.turnId);
+      setCart(res.cart);
+      setOrders((prev) => reconcileOrders(prev, res.orders));
+      applyStoppedOutcome(active.assistantId, res.committedOrderIds ?? [], res.rolledBack);
+    } catch {
+      applyStoppedOutcome(active.assistantId, [], false);
+    }
   }
 
   async function sendMessage(text: string) {
@@ -363,9 +420,15 @@ export default function App() {
     if (!trimmed || sending) return;
     setInput("");
     setSending(true);
+    // Keep cursor inside input box for rapid follow-up typing
+    requestAnimationFrame(() => inputRef.current?.focus());
 
     const userMsg: ChatMsg = { id: `u_${Date.now()}`, role: "user", content: trimmed };
     const assistantId = `a_${Date.now()}`;
+    const turnId = `turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const controller = new AbortController();
+    activeTurnRef.current = { turnId, assistantId, controller };
+
     const assistantMsg: ChatMsg = {
       id: assistantId,
       role: "assistant",
@@ -375,81 +438,111 @@ export default function App() {
     const nextHistory = [...messages, userMsg];
     setMessages([...nextHistory, assistantMsg]);
 
-    await streamChat(nextHistory, {
-      onTool: (trace) => {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === assistantId ? { ...m, toolTrace: [...(m.toolTrace ?? []), trace] } : m
-          )
-        );
-      },
-      onToken: (chunk) => {
-        setMessages((prev) =>
-          prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + chunk } : m))
-        );
-      },
-      onDone: (payload) => {
-        const orderPlacedInTurn = payload.toolTrace.some((t) => t.tool === "place_order" && t.ok);
-        const cartChangedInTurn = payload.toolTrace.some((t) => t.tool === "add_to_cart" && t.ok);
-        const previewedInTurn = payload.toolTrace.some((t) => t.tool === "preview_order" && t.ok);
-        const userDeclined = /^(no|nope|cancel|stop|wait|don'?t(\s+place(\s+it)?)?|not\s+yet|hold\s+on)\b/i.test(
-          trimmed
-        );
-        const clearPreviousConfirm =
-          orderPlacedInTurn ||
-          cartChangedInTurn ||
-          previewedInTurn ||
-          userDeclined ||
-          Boolean(payload.pendingConfirmation);
-
-        setMessages((prev) =>
-          prev.map((m) => {
-            if (m.id === assistantId) {
-              return {
-                ...m,
-                content: payload.reply,
-                toolTrace: payload.toolTrace,
-                pendingConfirmation:
-                  orderPlacedInTurn || userDeclined ? null : (payload.pendingConfirmation ?? null),
-              };
-            }
-            if (clearPreviousConfirm && m.pendingConfirmation) {
-              return { ...m, pendingConfirmation: null };
-            }
-            return m;
-          })
-        );
-        if (payload.pendingConfirmation?.requiresSecondConfirmation && payload.pendingConfirmation.secondConfirmationAckRequired) {
-          void api
-            .ackSecondConfirmation(
-              payload.pendingConfirmation.confirmationId,
-              payload.pendingConfirmation.approvalStage ?? 1
+    await streamChat(
+      nextHistory,
+      {
+        onStart: (serverTurnId) => {
+          if (activeTurnRef.current?.assistantId === assistantId) {
+            activeTurnRef.current.turnId = serverTurnId;
+          }
+        },
+        onTool: (trace) => {
+          if (activeTurnRef.current?.assistantId !== assistantId) return;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId ? { ...m, toolTrace: [...(m.toolTrace ?? []), trace] } : m
             )
-            .catch(() => {});
-        }
-        setCart(payload.cart);
-        const trackedIds = extractTrackedOrderIdsFromTrace(payload.toolTrace);
-        if (trackedIds.length > 0) {
-          setTrackedChatOrders((prev) =>
-            trackedIds.reduce((acc, id) => registerTrackedOrder(acc, id, assistantId), prev)
           );
-          void api
-            .listOrders()
-            .then((r) => setOrders((prev) => reconcileOrders(prev, r.orders)))
-            .catch(() => {});
-        }
-        if (orderPlacedInTurn) {
-          setSideTab("orders");
-        }
-        setSending(false);
+        },
+        onToken: (chunk) => {
+          if (activeTurnRef.current?.assistantId !== assistantId) return;
+          setMessages((prev) =>
+            prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + chunk } : m))
+          );
+        },
+        onStopped: (payload) => {
+          if (activeTurnRef.current?.assistantId === assistantId) {
+            activeTurnRef.current = null;
+          }
+          setCart(payload.cart);
+          setOrders((prev) => reconcileOrders(prev, payload.orders));
+          applyStoppedOutcome(assistantId, payload.committedOrderIds ?? [], payload.rolledBack);
+        },
+        onDone: (payload) => {
+          if (activeTurnRef.current?.assistantId === assistantId) {
+            activeTurnRef.current = null;
+          }
+          const orderPlacedInTurn = payload.toolTrace.some((t) => t.tool === "place_order" && t.ok);
+          const cartChangedInTurn = payload.toolTrace.some((t) => t.tool === "add_to_cart" && t.ok);
+          const previewedInTurn = payload.toolTrace.some((t) => t.tool === "preview_order" && t.ok);
+          const userDeclined = /^(no|nope|cancel|stop|wait|don'?t(\s+place(\s+it)?)?|not\s+yet|hold\s+on)\b/i.test(
+            trimmed
+          );
+          const clearPreviousConfirm =
+            orderPlacedInTurn ||
+            cartChangedInTurn ||
+            previewedInTurn ||
+            userDeclined ||
+            Boolean(payload.pendingConfirmation);
+
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id === assistantId) {
+                return {
+                  ...m,
+                  content: payload.reply,
+                  toolTrace: payload.toolTrace,
+                  pendingConfirmation:
+                    orderPlacedInTurn || userDeclined ? null : (payload.pendingConfirmation ?? null),
+                };
+              }
+              if (clearPreviousConfirm && m.pendingConfirmation) {
+                return { ...m, pendingConfirmation: null };
+              }
+              return m;
+            })
+          );
+          if (
+            payload.pendingConfirmation?.requiresSecondConfirmation &&
+            payload.pendingConfirmation.secondConfirmationAckRequired
+          ) {
+            void api
+              .ackSecondConfirmation(
+                payload.pendingConfirmation.confirmationId,
+                payload.pendingConfirmation.approvalStage ?? 1
+              )
+              .catch(() => {});
+          }
+          setCart(payload.cart);
+          const trackedIds = extractTrackedOrderIdsFromTrace(payload.toolTrace);
+          if (trackedIds.length > 0) {
+            setTrackedChatOrders((prev) =>
+              trackedIds.reduce((acc, id) => registerTrackedOrder(acc, id, assistantId), prev)
+            );
+            void api
+              .listOrders()
+              .then((r) => setOrders((prev) => reconcileOrders(prev, r.orders)))
+              .catch(() => {});
+          }
+          if (orderPlacedInTurn) {
+            setSideTab("orders");
+          }
+          setSending(false);
+          inputRef.current?.focus();
+        },
+        onError: (errMsg) => {
+          if (activeTurnRef.current?.assistantId === assistantId) {
+            activeTurnRef.current = null;
+          }
+          setMessages((prev) =>
+            prev.map((m) => (m.id === assistantId ? { ...m, content: `Error: ${errMsg}` } : m))
+          );
+          setSending(false);
+          inputRef.current?.focus();
+        },
       },
-      onError: (errMsg) => {
-        setMessages((prev) =>
-          prev.map((m) => (m.id === assistantId ? { ...m, content: `Error: ${errMsg}` } : m))
-        );
-        setSending(false);
-      },
-    });
+      { signal: controller.signal, turnId }
+    );
   }
 
   async function handleConfirmOrder(conf: PendingConfirmation) {
@@ -744,14 +837,30 @@ export default function App() {
             }}
           >
             <input
+              ref={inputRef}
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Try: spicy veg meal under ₹300 in 30 min, no peanuts…"
-              disabled={sending}
+              placeholder={
+                sending
+                  ? "Genie is replying… you can keep typing or click Stop"
+                  : "Try: spicy veg meal under ₹300 in 30 min, no peanuts…"
+              }
             />
-            <button className="btn-primary" style={{ width: "auto" }} type="submit" disabled={sending}>
-              <Send size={15} /> Send
-            </button>
+            {sending ? (
+              <button
+                className="btn-stop"
+                style={{ width: "auto" }}
+                type="button"
+                onClick={handleStop}
+                aria-label="Stop response"
+              >
+                <Square size={13} fill="currentColor" /> Stop
+              </button>
+            ) : (
+              <button className="btn-primary" style={{ width: "auto" }} type="submit">
+                <Send size={15} /> Send
+              </button>
+            )}
           </form>
         </main>
 

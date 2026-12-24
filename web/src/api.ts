@@ -92,34 +92,67 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ reason: "Cancelled by user from web UI" }),
     }),
+  stopChat: (turnId?: string) =>
+    apiFetch<{
+      ok: boolean;
+      stopped: boolean;
+      alreadyCompleted?: boolean;
+      alreadyStopped?: boolean;
+      rolledBack: boolean;
+      committedOrderIds: string[];
+      cart: Cart;
+      orders: Order[];
+    }>("/api/chat/stop", {
+      method: "POST",
+      body: JSON.stringify(turnId ? { turnId } : {}),
+    }),
 };
 
 export async function streamChat(
   history: ChatMsg[],
   handlers: {
+    onStart?: (turnId: string) => void;
     onTool: (trace: ToolTraceEntry) => void;
     onToken: (text: string) => void;
     onDone: (payload: {
+      turnId?: string;
       reply: string;
       toolTrace: ToolTraceEntry[];
       cart: Cart;
       pendingConfirmation?: PendingConfirmation | null;
     }) => void;
+    onStopped?: (payload: {
+      turnId?: string;
+      rolledBack: boolean;
+      committedOrderIds: string[];
+      cart: Cart;
+      orders: Order[];
+    }) => void;
     onError: (message: string) => void;
-  }
+  },
+  options?: { signal?: AbortSignal; turnId?: string }
 ): Promise<void> {
   const token = getToken();
-  const res = await fetch("/api/chat", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify({
-      stream: true,
-      messages: buildModelMessages(history),
-    }),
-  });
+  let res: Response;
+  try {
+    res = await fetch("/api/chat", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      signal: options?.signal,
+      body: JSON.stringify({
+        stream: true,
+        ...(options?.turnId ? { turnId: options.turnId } : {}),
+        messages: buildModelMessages(history),
+      }),
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") return;
+    handlers.onError(err instanceof Error ? err.message : "Network error");
+    return;
+  }
 
   if (!res.ok || !res.body) {
     handlers.onError(`Chat failed (${res.status})`);
@@ -130,31 +163,38 @@ export async function streamChat(
   const decoder = new TextDecoder();
   let buffer = "";
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
 
-    const blocks = buffer.split("\n\n");
-    buffer = blocks.pop() ?? "";
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() ?? "";
 
-    for (const block of blocks) {
-      let event = "message";
-      let dataStr = "";
-      for (const line of block.split("\n")) {
-        if (line.startsWith("event:")) event = line.slice(6).trim();
-        else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
-      }
-      if (!dataStr) continue;
-      try {
-        const data = JSON.parse(dataStr);
-        if (event === "tool") handlers.onTool(data);
-        else if (event === "token") handlers.onToken(data.text ?? "");
-        else if (event === "done") handlers.onDone(data);
-        else if (event === "error") handlers.onError(data.error ?? "Stream error");
-      } catch {
-        // Ignore malformed SSE chunk
+      for (const block of blocks) {
+        let event = "message";
+        let dataStr = "";
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event:")) event = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+        }
+        if (!dataStr) continue;
+        try {
+          const data = JSON.parse(dataStr);
+          if (event === "start" && typeof data.turnId === "string") handlers.onStart?.(data.turnId);
+          else if (event === "tool") handlers.onTool(data);
+          else if (event === "token") handlers.onToken(data.text ?? "");
+          else if (event === "done") handlers.onDone(data);
+          else if (event === "stopped") handlers.onStopped?.(data);
+          else if (event === "error") handlers.onError(data.error ?? "Stream error");
+        } catch {
+          // Ignore malformed SSE chunk
+        }
       }
     }
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") return;
+    handlers.onError(err instanceof Error ? err.message : "Stream interrupted");
   }
 }
