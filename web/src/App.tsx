@@ -33,27 +33,108 @@ const QUICK_PROMPTS = [
   "a dessert under 150",
 ];
 
+function renderInlineTokens(text: string) {
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return tokens.map((tok, i) => {
+    if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
+      return <strong key={i}>{tok.slice(2, -2)}</strong>;
+    }
+    if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
+      return <code key={i}>{tok.slice(1, -1)}</code>;
+    }
+    return tok;
+  });
+}
+
+function isTableSeparatorRow(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|") && !trimmed.includes("-")) return false;
+  return /^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(trimmed);
+}
+
+function splitTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+  return trimmed.split("|").map((cell) => cell.trim());
+}
+
+function getColumnAlignments(separatorLine: string): Array<"left" | "center" | "right"> {
+  return splitTableRow(separatorLine).map((cell) => {
+    const startsColon = cell.startsWith(":");
+    const endsColon = cell.endsWith(":");
+    if (startsColon && endsColon) return "center";
+    if (endsColon) return "right";
+    return "left";
+  });
+}
+
 function renderInlineMarkdown(text: string) {
-  return text.split("\n").map((line, lineIdx) => {
+  const lines = text.split("\n");
+  const blocks: React.ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    // Detect GFM Markdown table block (header row + separator row + 0+ body rows)
+    if (
+      i + 1 < lines.length &&
+      lines[i].includes("|") &&
+      isTableSeparatorRow(lines[i + 1])
+    ) {
+      const headers = splitTableRow(lines[i]);
+      const aligns = getColumnAlignments(lines[i + 1]);
+      const bodyRows: string[][] = [];
+      let j = i + 2;
+      while (j < lines.length && lines[j].trim() !== "" && lines[j].includes("|")) {
+        bodyRows.push(splitTableRow(lines[j]));
+        j++;
+      }
+
+      blocks.push(
+        <div key={`tbl_${i}`} className="md-table-wrap">
+          <table className="md-table">
+            <thead>
+              <tr>
+                {headers.map((header, colIdx) => (
+                  <th key={colIdx} style={{ textAlign: aligns[colIdx] ?? "left" }}>
+                    {renderInlineTokens(header)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {bodyRows.map((row, rowIdx) => (
+                <tr key={rowIdx}>
+                  {headers.map((_, colIdx) => (
+                    <td key={colIdx} style={{ textAlign: aligns[colIdx] ?? "left" }}>
+                      {renderInlineTokens(row[colIdx] ?? "")}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+
+      i = j;
+      continue;
+    }
+
+    const line = lines[i];
     const bulletMatch = line.match(/^\s*[-*]\s+(.*)$/);
     const content = bulletMatch ? bulletMatch[1] : line;
-    const tokens = content.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-    const rendered = tokens.map((tok, i) => {
-      if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
-        return <strong key={i}>{tok.slice(2, -2)}</strong>;
-      }
-      if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
-        return <code key={i}>{tok.slice(1, -1)}</code>;
-      }
-      return tok;
-    });
-    return (
-      <div key={lineIdx} style={bulletMatch ? { paddingLeft: 12 } : undefined}>
+    const rendered = renderInlineTokens(content);
+    blocks.push(
+      <div key={`ln_${i}`} style={bulletMatch ? { paddingLeft: 12 } : undefined}>
         {bulletMatch ? "• " : null}
         {rendered.length > 0 && !(rendered.length === 1 && rendered[0] === "") ? rendered : "\u00A0"}
       </div>
     );
-  });
+    i++;
+  }
+
+  return blocks;
 }
 
 function ToolTraceItem({ entry }: { entry: ToolTraceEntry }) {
