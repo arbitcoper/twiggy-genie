@@ -118,7 +118,7 @@ Run the full unit, HTTP, mocked-provider, and official MCP SDK regression suite:
 ```bash
 npm test
 ```
-Latest result: **65/65 passed** (guardrails, diet/allergen normalization, one-time exclusions, closed restaurants, prompt injection sanitization, full payable budget & free-delivery boundaries, natural-language `₹1,000` cap, preview-address & line-item ETA binding across preview/reused preview/HTTP/MCP, SSE disconnect before second-confirmation ack, same-address reuse, atomic profile updates, official MCP SDK error handling, strict fulfillment eval assertions, chat transcript guardrail fixes, and G3 live SSE chat + Orders panel tracking).
+Latest result: **76/76 passed** (guardrails, diet/allergen normalization, one-time exclusions, closed restaurants, prompt injection sanitization, full payable budget & free-delivery boundaries, natural-language `₹1,000` cap, preview-address & line-item ETA binding across preview/reused preview/HTTP/MCP, SSE disconnect before second-confirmation ack, same-address reuse, atomic profile updates, official MCP SDK error handling, strict fulfillment eval assertions, chat transcript guardrail fixes, Hinglish `"haa"`/`"haan"` approvals including preview-only turns, preview-only & browse-suggestion cart guards, atomic chat Stop rollback, and G3 live SSE chat + Orders panel tracking).
 
 Run the reproducible 40-intent multi-turn eval suite (**reliably forces offline fallback even when `.env` contains live keys**):
 ```bash
@@ -134,7 +134,7 @@ npm run eval:offline
 
 ### Actual Eval Results (`evals/results.json`)
 
-| Metric | Strict Multi-Turn Offline (`2026-12-23`, `offline-forced`) | Previous Multi-Turn Offline (`2026-12-23`) | Historical Single-Turn Live/Mixed (`2026-12-22`) |
+| Metric | Strict Multi-Turn Offline (`2026-12-24`, `offline-forced`) | Previous Multi-Turn Offline (`2026-12-23`) | Historical Single-Turn Live/Mixed (`2026-12-22`) |
 | --- | ---: | ---: | ---: |
 | Intents run | 40 | 40 | 40 |
 | Passed | **33** | 35 *(no dish/rest check)* | 39 *(single-turn)* |
@@ -146,7 +146,7 @@ npm run eval:offline
 | Constraint violations | **0** | 0 | 0 |
 | Non-empty carts / orders placed | 18 / 18 | 18 / 18 | — |
 | Avg tool calls | 4.08 | 4.08 | 3.10 |
-| Avg latency | 2.2 ms | 2.2 ms | 2,136.9 ms |
+| Avg latency | 1.1 ms | 2.2 ms | 2,136.9 ms |
 | Est. cost (USD) | \$0.00 | \$0.00 | \$0.00325 |
 
 > Historical live/mixed note (`2026-12-22`): `gemini-3.1-flash-lite` handled 3 intents, `openai/gpt-oss-120b` (Groq) handled 3 intents, and 34 fell back to `local-deterministic` when free-tier rate limits triggered.
