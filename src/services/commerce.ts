@@ -39,6 +39,19 @@ export class CommerceError extends Error {
   }
 }
 
+export interface UserTurnSnapshot {
+  userId: string;
+  budget: number;
+  cart: import("../types.js").Cart;
+  confirmations: Array<[string, import("../types.js").OrderConfirmation]>;
+  sessionConstraints: {
+    exclusions: string[];
+    maxTotal: number | null;
+    allowOverBudget: boolean;
+  } | null;
+  existingOrderIds: Set<string>;
+}
+
 export class CommerceService {
   private readonly sessionConstraints = new Map<
     string,
@@ -108,6 +121,77 @@ export class CommerceService {
 
   public clearSessionConstraints(userId: string): void {
     this.sessionConstraints.delete(userId);
+  }
+
+  public snapshotUserTurnState(user: UserProfile): UserTurnSnapshot {
+    const cart = this.db.getOrCreateCart(user.id);
+    const confirmations: Array<[string, import("../types.js").OrderConfirmation]> = [];
+    for (const [id, conf] of this.db.confirmations.entries()) {
+      if (conf.userId === user.id) {
+        confirmations.push([id, structuredClone(conf)]);
+      }
+    }
+    const existingOrderIds = new Set<string>();
+    for (const [orderId, order] of this.db.orders.entries()) {
+      if (order.userId === user.id) existingOrderIds.add(orderId);
+    }
+    const sc = this.sessionConstraints.get(user.id);
+    return {
+      userId: user.id,
+      budget: user.budget,
+      cart: structuredClone(cart),
+      confirmations,
+      sessionConstraints: sc
+        ? {
+            exclusions: [...sc.exclusions],
+            maxTotal: sc.maxTotal,
+            allowOverBudget: sc.allowOverBudget,
+          }
+        : null,
+      existingOrderIds,
+    };
+  }
+
+  public restoreUserTurnState(
+    user: UserProfile,
+    snapshot: UserTurnSnapshot
+  ): { rolledBack: boolean; committedOrderIds: string[] } {
+    const committedOrderIds: string[] = [];
+    for (const [orderId, order] of this.db.orders.entries()) {
+      if (order.userId === user.id && !snapshot.existingOrderIds.has(orderId)) {
+        committedOrderIds.push(orderId);
+      }
+    }
+
+    // Restore user's budget (if mutated during the aborted turn)
+    user.budget = snapshot.budget;
+
+    // Restore cart atomically
+    this.db.carts.set(user.id, structuredClone(snapshot.cart));
+
+    // Remove confirmations created during this turn and restore prior ones
+    for (const [id, conf] of [...this.db.confirmations.entries()]) {
+      if (conf.userId === user.id) {
+        this.db.confirmations.delete(id);
+      }
+    }
+    for (const [id, conf] of snapshot.confirmations) {
+      this.db.confirmations.set(id, structuredClone(conf));
+    }
+
+    // Restore session constraints
+    if (snapshot.sessionConstraints) {
+      this.sessionConstraints.set(user.id, {
+        exclusions: new Set(snapshot.sessionConstraints.exclusions),
+        maxTotal: snapshot.sessionConstraints.maxTotal,
+        allowOverBudget: snapshot.sessionConstraints.allowOverBudget,
+      });
+    } else {
+      this.sessionConstraints.delete(user.id);
+    }
+
+    this.db.persist();
+    return { rolledBack: true, committedOrderIds };
   }
 
   private invalidateUserConfirmations(userId: string): void {

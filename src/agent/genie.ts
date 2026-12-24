@@ -129,9 +129,17 @@ export interface AgentRunResult {
   } | null;
 }
 
+export class TurnAbortedError extends Error {
+  constructor(message = "Turn stopped by user.") {
+    super(message);
+    this.name = "TurnAbortedError";
+  }
+}
+
 export interface AgentCallbacks {
   onToken?: (chunk: string) => void;
   onTool?: (entry: ToolTraceEntry) => void;
+  signal?: AbortSignal;
 }
 
 interface ToolDef {
@@ -353,6 +361,9 @@ export class GenieAgent {
     const start = Date.now();
     let ok = true;
     let data: unknown;
+    if (callbacks?.signal?.aborted) {
+      throw new TurnAbortedError();
+    }
     try {
       switch (name) {
         case "search_restaurants":
@@ -730,6 +741,7 @@ export class GenieAgent {
     let alreadyMutated = false;
     const wrappedCallbacks: AgentCallbacks = {
       onToken: callbacks?.onToken,
+      signal: callbacks?.signal,
       onTool: (entry) => {
         capturedTrace.push(entry);
         if (
@@ -748,6 +760,9 @@ export class GenieAgent {
           await this.runWithGemini(user, systemPrompt, history, wrappedCallbacks, startMs, priorPreviewId, turnKey)
         );
       } catch (err) {
+        if (err instanceof TurnAbortedError || callbacks?.signal?.aborted) {
+          throw new TurnAbortedError();
+        }
         console.warn("[GenieAgent] Gemini failed:", err instanceof Error ? err.message : err);
         if (alreadyMutated) {
           const msg = "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
@@ -775,6 +790,9 @@ export class GenieAgent {
           await this.runWithOpenAiCompat(user, systemPrompt, history, wrappedCallbacks, startMs, priorPreviewId, turnKey)
         );
       } catch (err) {
+        if (err instanceof TurnAbortedError || callbacks?.signal?.aborted) {
+          throw new TurnAbortedError();
+        }
         console.warn("[GenieAgent] OpenAI-compat failed:", err instanceof Error ? err.message : err);
         if (alreadyMutated) {
           const msg = "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
@@ -826,10 +844,14 @@ export class GenieAgent {
     let finalReply = "I couldn't complete that request right now. Please try again.";
     const seenAddsInTurn = new Set<string>();
     for (let step = 0; step < 8; step++) {
+      if (callbacks?.signal?.aborted) throw new TurnAbortedError();
+      const geminiSignal = callbacks?.signal
+        ? AbortSignal.any([callbacks.signal, AbortSignal.timeout(15_000)])
+        : AbortSignal.timeout(15_000);
       const response = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(15_000),
+        signal: geminiSignal,
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents,
@@ -958,13 +980,17 @@ export class GenieAgent {
     let finalReply = "I couldn't complete that request right now. Please try again.";
     const seenAddsInTurn = new Set<string>();
     for (let step = 0; step < 8; step++) {
+      if (callbacks?.signal?.aborted) throw new TurnAbortedError();
+      const oaiSignal = callbacks?.signal
+        ? AbortSignal.any([callbacks.signal, AbortSignal.timeout(15_000)])
+        : AbortSignal.timeout(15_000);
       const response = await fetch(`${CONFIG.openaiBaseUrl}/chat/completions`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${CONFIG.openaiApiKey}`,
         },
-        signal: AbortSignal.timeout(15_000),
+        signal: oaiSignal,
         body: JSON.stringify({
           model: CONFIG.openaiModel,
           messages,
