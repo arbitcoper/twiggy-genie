@@ -260,3 +260,39 @@ test("Transcript bug 8: set_cart_item_quantity reduces cart cleanly while add_to
     sim.stopAll();
   }
 });
+
+test("Transcript bug 9: 'yes' to increase-budget prompt with empty cart allows add_to_cart at proposed cap", async () => {
+  const { agent, commerce, makeUser, sim } = setup();
+  const user = makeUser({ budget: 500 });
+  commerce.setSessionBudgetCap(user.id, 100);
+
+  const restore = mockGemini([
+    [{ functionCall: { name: "add_to_cart", args: { dish_id: "D1375", quantity: 1 } } }],
+    [{ text: "Added 1x Gulab Jamun (Combo) to your cart for ₹134 total." }],
+  ]);
+
+  try {
+    const res = await agent.run(user, [
+      { role: "user", content: "desert options under 100" },
+      {
+        role: "assistant",
+        content:
+          "I apologize, but adding the Gulab Jamun (₹100) would bring your total to ₹134 including taxes and delivery fees, which exceeds your ₹100 budget.\n\nWould you like to increase your budget to ₹150 to proceed with this order?",
+      },
+      { role: "user", content: "yes" },
+    ]);
+
+    assert.equal(res.toolTrace[0].tool, "add_to_cart");
+    assert.equal(res.toolTrace[0].ok, true, res.toolTrace[0].resultSummary);
+    assert.equal(commerce.getSessionConstraints(user.id).maxTotal, 150);
+    assert.equal(user.budget, 500);
+    const cart = commerce.viewCart(user).cart;
+    assert.equal(cart.items.length, 1);
+    assert.equal(cart.items[0].dishId, "D1375");
+    assert.equal(cart.total, 134);
+    assert.equal(commerce.listOrders(user).orders.length, 0);
+  } finally {
+    restore();
+    sim.stopAll();
+  }
+});

@@ -357,8 +357,14 @@ export class GenieAgent {
           data = this.commerce.getMenu(user, String(args.restaurant_id ?? ""), args);
           break;
         case "add_to_cart": {
-          // NEVER allow an LLM to mutate/double the cart during an explicit order approval turn!
-          if (latestUserMessage !== undefined && isUnambiguousApproval(latestUserMessage)) {
+          // NEVER allow an LLM to mutate/double the cart during an explicit order approval turn
+          // (when a prior presented preview exists OR the cart already has items awaiting confirmation).
+          const hasCartItems = this.db.getOrCreateCart(user.id).items.length > 0;
+          if (
+            (priorPreviewId || hasCartItems) &&
+            latestUserMessage !== undefined &&
+            isUnambiguousApproval(latestUserMessage)
+          ) {
             throw new CommerceError(
               "Blocked add_to_cart on an order confirmation turn. Do not add or duplicate items when the user is confirming their existing cart.",
               400,
@@ -407,7 +413,12 @@ export class GenieAgent {
           break;
         }
         case "set_cart_item_quantity": {
-          if (latestUserMessage !== undefined && isUnambiguousApproval(latestUserMessage)) {
+          const hasCartItems = this.db.getOrCreateCart(user.id).items.length > 0;
+          if (
+            (priorPreviewId || hasCartItems) &&
+            latestUserMessage !== undefined &&
+            isUnambiguousApproval(latestUserMessage)
+          ) {
             throw new CommerceError(
               "Blocked set_cart_item_quantity on an order confirmation turn.",
               400,
@@ -612,7 +623,19 @@ export class GenieAgent {
         this.commerce.setSessionBudgetCap(user.id, raisedCap, { replace: true });
       }
     } else if (isBudgetOverrideApproval(latestText, prevAssistantMsg)) {
-      this.commerce.setSessionAllowOverBudget(user.id, true);
+      const proposedCapMatch = prevAssistantMsg.match(
+        /\b(?:increase|raise)\s+(?:your\s+|the\s+)?budget\s+to\s+(?:₹|rs\.?\s*|inr\s*)?(\d{1,3}(?:,\d{3})+|\d{2,6})\b/i
+      );
+      if (proposedCapMatch?.[1]) {
+        const proposedCap = Number(proposedCapMatch[1].replace(/,/g, ""));
+        if (Number.isFinite(proposedCap) && proposedCap > 0) {
+          this.commerce.setSessionBudgetCap(user.id, proposedCap, { replace: true });
+        } else {
+          this.commerce.setSessionAllowOverBudget(user.id, true);
+        }
+      } else {
+        this.commerce.setSessionAllowOverBudget(user.id, true);
+      }
     }
 
     const turnKey = this.computeTurnKey(history);
