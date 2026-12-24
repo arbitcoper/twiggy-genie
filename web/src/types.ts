@@ -48,6 +48,7 @@ export interface Order {
   status: string;
   timeline: Array<{ status: string; at: string; note: string }>;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface ToolTraceEntry {

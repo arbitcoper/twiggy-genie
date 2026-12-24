@@ -1,3 +1,4 @@
+import { buildModelMessages } from "./orderTracking";
 import type { Cart, ChatMsg, Order, PendingConfirmation, ToolTraceEntry, UserProfile } from "./types";
 
 const TOKEN_KEY = "twiggy_token";
@@ -116,7 +117,7 @@ export async function streamChat(
     },
     body: JSON.stringify({
       stream: true,
-      messages: history.map((m) => ({ role: m.role, content: m.content })),
+      messages: buildModelMessages(history),
     }),
   });
 

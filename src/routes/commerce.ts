@@ -198,7 +198,7 @@ export function createCommerceRouter(
       res.write(": ping\n\n");
     }, 20_000);
 
-    req.on("close", () => {
+    res.on("close", () => {
       clearInterval(keepAlive);
       simulator.off("order:update", onUpdate);
     });

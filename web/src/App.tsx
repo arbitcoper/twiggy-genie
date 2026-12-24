@@ -14,9 +14,16 @@ import {
   Utensils,
 } from "lucide-react";
 import { api, getToken, setToken, streamChat } from "./api";
+import {
+  extractTrackedOrderIdsFromTrace,
+  formatOrderStatusLabel,
+  mergeOrderUpdate,
+  ORDER_STAGES,
+  reconcileOrders,
+  registerTrackedOrder,
+  type TrackedChatOrder,
+} from "./orderTracking";
 import type { Cart, ChatMsg, Order, PendingConfirmation, ToolTraceEntry, UserProfile } from "./types";
-
-const ORDER_STAGES = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
 
 const QUICK_PROMPTS = [
   "order something spicy under 300 that arrives in 30 minutes, no peanuts",
@@ -69,6 +76,52 @@ function ToolTraceItem({ entry }: { entry: ToolTraceEntry }) {
   );
 }
 
+function ChatOrderTrackingCard({ order }: { order: Order }) {
+  const currentIdx = ORDER_STAGES.indexOf(order.status as (typeof ORDER_STAGES)[number]);
+  const isCancelled = order.status === "CANCELLED";
+  const latestNote = order.timeline?.[order.timeline.length - 1]?.note;
+
+  return (
+    <div className={`chat-track-card ${isCancelled ? "cancelled" : ""}`} data-order-id={order.orderId}>
+      <div className="chat-track-head">
+        <span className="chat-track-title">
+          <Package size={14} />
+          <span>{order.orderId}</span>
+        </span>
+        <span className={`pill ${isCancelled ? "allergen" : "diet"}`}>
+          {formatOrderStatusLabel(order.status)}
+        </span>
+      </div>
+      <div className="chat-track-meta">
+        <span>{order.restaurantName}</span>
+        <span>·</span>
+        <span>₹{order.total}</span>
+        {!isCancelled && (
+          <>
+            <span>·</span>
+            <span className="chat-track-eta">
+              <Clock size={12} /> ~{order.estimatedEtaMinutes} min
+            </span>
+          </>
+        )}
+      </div>
+      {!isCancelled ? (
+        <div className="chat-track-steps" aria-label="Order progress">
+          {ORDER_STAGES.map((st, idx) => (
+            <div key={st} className={`chat-track-step ${idx <= currentIdx ? "done" : ""}`}>
+              <span className="chat-track-dot" />
+              <span>{formatOrderStatusLabel(st)}</span>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="chat-track-note">{latestNote || "Order was cancelled."}</div>
+      )}
+      {!isCancelled && latestNote && <div className="chat-track-note">{latestNote}</div>}
+    </div>
+  );
+}
+
 export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -88,6 +141,7 @@ export default function App() {
   const [sending, setSending] = useState(false);
   const [cart, setCart] = useState<Cart | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [trackedChatOrders, setTrackedChatOrders] = useState<TrackedChatOrder[]>([]);
   const [sideTab, setSideTab] = useState<"cart" | "orders">("cart");
   const [profileOpen, setProfileOpen] = useState(false);
   const [secondConfirmedIds, setSecondConfirmedIds] = useState<Record<string, boolean>>({});
@@ -116,26 +170,40 @@ export default function App() {
       .finally(() => setAuthLoading(false));
   }, []);
 
-  // G3: live SSE order status stream
+  // G3: live SSE order status stream (shared state for chat + Orders panel)
   useEffect(() => {
     if (!user) return;
     const token = getToken();
     if (!token) return;
+    let active = true;
     const es = new EventSource(`/api/orders/stream/live?token=${encodeURIComponent(token)}`);
+
+    // Reconcile with server snapshot on initial open and every reconnect so missed events catch up.
+    es.onopen = () => {
+      void api
+        .listOrders()
+        .then((res) => {
+          if (!active) return;
+          setOrders((prev) => reconcileOrders(prev, res.orders));
+        })
+        .catch(() => {
+          // ignore transient reconnect sync errors
+        });
+    };
+
     es.addEventListener("order", (evt) => {
+      if (!active) return;
       try {
         const updated = JSON.parse((evt as MessageEvent).data) as Order;
-        setOrders((prev) => {
-          const exists = prev.some((o) => o.orderId === updated.orderId);
-          return exists
-            ? prev.map((o) => (o.orderId === updated.orderId ? updated : o))
-            : [updated, ...prev];
-        });
+        setOrders((prev) => mergeOrderUpdate(prev, updated));
       } catch {
-        // ignore
+        // ignore malformed event
       }
     });
-    return () => es.close();
+    return () => {
+      active = false;
+      es.close();
+    };
   }, [user]);
 
   useEffect(() => {
@@ -145,7 +213,7 @@ export default function App() {
   async function refreshSideData() {
     const [cartRes, ordRes] = await Promise.all([api.getCart(), api.listOrders()]);
     setCart(cartRes.cart);
-    setOrders(ordRes.orders);
+    setOrders((prev) => reconcileOrders(prev, ordRes.orders));
   }
 
   async function handleAuthSubmit(e: React.FormEvent) {
@@ -169,6 +237,10 @@ export default function App() {
               budget: Number(budget) || 500,
             });
       setToken(res.token);
+      setMessages([]);
+      setTrackedChatOrders([]);
+      setOrders([]);
+      setSecondConfirmedIds({});
       setUser(res.user);
       await refreshSideData();
     } catch (err) {
@@ -181,6 +253,10 @@ export default function App() {
     try {
       const res = await api.login(demoEmail, "Password123!");
       setToken(res.token);
+      setMessages([]);
+      setTrackedChatOrders([]);
+      setOrders([]);
+      setSecondConfirmedIds({});
       setUser(res.user);
       await refreshSideData();
     } catch (err) {
@@ -194,6 +270,8 @@ export default function App() {
     setMessages([]);
     setCart(null);
     setOrders([]);
+    setTrackedChatOrders([]);
+    setSecondConfirmedIds({});
   }
 
   async function sendMessage(text: string) {
@@ -266,8 +344,17 @@ export default function App() {
             .catch(() => {});
         }
         setCart(payload.cart);
+        const trackedIds = extractTrackedOrderIdsFromTrace(payload.toolTrace);
+        if (trackedIds.length > 0) {
+          setTrackedChatOrders((prev) =>
+            trackedIds.reduce((acc, id) => registerTrackedOrder(acc, id, assistantId), prev)
+          );
+          void api
+            .listOrders()
+            .then((r) => setOrders((prev) => reconcileOrders(prev, r.orders)))
+            .catch(() => {});
+        }
         if (orderPlacedInTurn) {
-          void api.listOrders().then((r) => setOrders(r.orders));
           setSideTab("orders");
         }
         setSending(false);
@@ -292,12 +379,15 @@ export default function App() {
         conf.confirmationId,
         conf.requiresSecondConfirmation ? conf.secondConfirmationId : undefined
       );
+      const msgId = `sys_${Date.now()}`;
+      setOrders((prev) => mergeOrderUpdate(prev, res.order));
+      setTrackedChatOrders((prev) => registerTrackedOrder(prev, res.order.orderId, msgId));
       setMessages((prev) => [
         ...prev.map((m) => ({ ...m, pendingConfirmation: null })),
         {
-          id: `sys_${Date.now()}`,
+          id: msgId,
           role: "assistant",
-          content: `✅ ${res.message} Track live updates in the Orders panel.`,
+          content: `✅ ${res.message}`,
         },
       ]);
       await refreshSideData();
@@ -549,6 +639,15 @@ export default function App() {
                     </div>
                   </div>
                 )}
+
+                {trackedChatOrders
+                  .filter((entry) => entry.anchorMsgId === m.id)
+                  .map((entry) => {
+                    const liveOrder = orders.find((o) => o.orderId === entry.orderId);
+                    return liveOrder ? (
+                      <ChatOrderTrackingCard key={entry.orderId} order={liveOrder} />
+                    ) : null;
+                  })}
               </div>
             ))}
           </div>
@@ -700,7 +799,9 @@ export default function App() {
                   <div key={order.orderId} className="order-card">
                     <div className="order-head">
                       <span>{order.orderId}</span>
-                      <span className={`pill ${isCancelled ? "allergen" : "diet"}`}>{order.status}</span>
+                      <span className={`pill ${isCancelled ? "allergen" : "diet"}`}>
+                        {formatOrderStatusLabel(order.status)}
+                      </span>
                     </div>
                     <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
                       {order.restaurantName} · ₹{order.total} · ~{order.estimatedEtaMinutes} min
