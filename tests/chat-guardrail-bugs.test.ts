@@ -296,3 +296,33 @@ test("Transcript bug 9: 'yes' to increase-budget prompt with empty cart allows a
     sim.stopAll();
   }
 });
+
+test("Transcript bug 10: Hinglish 'haa' to budget-increase prompt unlocks >₹500 order cleanly", async () => {
+  const { agent, commerce, makeUser, sim } = setup();
+  const user = makeUser({ budget: 500 });
+  // Empty cart -> reply "haa" to Hinglish budget increase prompt for ₹571
+  const restore = mockGemini([
+    [{ functionCall: { name: "add_to_cart", args: { dish_id: "D0001", quantity: 2 } } }], // ₹720+ > ₹500
+    [{ text: "Added 2x Mysore Masala Dosa." }],
+  ]);
+
+  try {
+    const res = await agent.run(user, [
+      { role: "user", content: "haa 571 bhi theek hai, confirm kar do" },
+      {
+        role: "assistant",
+        content:
+          "Aapka budget ₹500 hai aur ye order ₹571 ka ho raha hai. Kya main aapke budget ko ₹571 tak badha kar order confirm karun?",
+      },
+      { role: "user", content: "haa" },
+    ]);
+
+    assert.equal(res.toolTrace[0].tool, "add_to_cart");
+    assert.equal(res.toolTrace[0].ok, true, res.toolTrace[0].resultSummary);
+    assert.equal(user.budget, 500);
+    assert.equal(commerce.getSessionConstraints(user.id).allowOverBudget, true);
+  } finally {
+    restore();
+    sim.stopAll();
+  }
+});
