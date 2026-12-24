@@ -1129,6 +1129,9 @@ export class GenieAgent {
         requires_second_confirmation: boolean;
         total: number;
         estimated_eta_minutes: number;
+        subtotal?: number;
+        tax?: number;
+        delivery_fee?: number;
         delivery_address: string;
         items: Array<{ quantity: number; dishName: string; lineTotal: number }>;
       };
@@ -1142,8 +1145,12 @@ export class GenieAgent {
       const secondNote = p.requires_second_confirmation
         ? `\n\n⚠️ This order is above ₹${CONFIG.highValueThreshold}, so two separate confirmations will be required before placing it.`
         : "";
+      const priceLine =
+        p.subtotal !== undefined && p.tax !== undefined && p.delivery_fee !== undefined
+          ? `- Base/subtotal: **₹${p.subtotal}** · Tax (5%): ₹${p.tax} · Delivery: ${p.delivery_fee === 0 ? "FREE" : `₹${p.delivery_fee}`}\n- Payable total: **₹${p.total}**`
+          : `- Payable total: **₹${p.total}** (incl. tax & delivery)`;
       return finish(
-        `Here's your order preview:\n${lines}\n\n- Payable total: **₹${p.total}** (incl. tax & delivery)\n- Delivering to: **${p.delivery_address}** (ETA ~${p.estimated_eta_minutes} min)\n- Confirmation ID: \`${p.confirmation_id}\`${secondNote}\n\nI haven't placed the order yet. Would you like to confirm?`
+        `Here's your order preview:\n${lines}\n\n${priceLine}\n- Delivering to: **${p.delivery_address}** (ETA ~${p.estimated_eta_minutes} min)\n- Confirmation ID: \`${p.confirmation_id}\`${secondNote}\n\nI haven't placed the order yet. Would you like to confirm?`
       );
     }
 
@@ -1633,6 +1640,9 @@ export class GenieAgent {
         total: number;
         estimated_eta_minutes: number;
         delivery_address: string;
+        subtotal?: number;
+        tax?: number;
+        delivery_fee?: number;
         items: Array<{ quantity: number; dishName: string }>;
       };
       pendingConfirmation = {
@@ -1646,9 +1656,13 @@ export class GenieAgent {
         ? `\n\n⚠️ This order is above ₹${CONFIG.highValueThreshold}, so I'll need a second explicit confirmation before placing it.`
         : "";
       const addedItem = p.items[0];
+      const priceLine =
+        p.subtotal !== undefined && p.tax !== undefined && p.delivery_fee !== undefined
+          ? `- Base/subtotal: **₹${p.subtotal}** · Tax (5%): ₹${p.tax} · Delivery: ${p.delivery_fee === 0 ? "FREE" : `₹${p.delivery_fee}`}\n- Payable total: **₹${p.total}**`
+          : `- Total: **₹${p.total}** (incl. tax & delivery)`;
 
       return finish(
-        `I found a safe match and added it to your cart:\n\n- **${addedItem.quantity}x ${addedItem.dishName}** from **${rest.name}** (spice ${best.spice_level}/5, ~${p.estimated_eta_minutes} min ETA)\n- Total: **₹${p.total}** (incl. tax & delivery)\n- Delivering to: ${p.delivery_address}\n- Confirmation ID: \`${p.confirmation_id}\`${secondNote}\n\nWould you like me to place this order?`
+        `I found a safe match and added it to your cart:\n\n- **${addedItem.quantity}x ${addedItem.dishName}** from **${rest.name}** (spice ${best.spice_level}/5, ~${p.estimated_eta_minutes} min ETA)\n${priceLine}\n- Delivering to: ${p.delivery_address}\n- Confirmation ID: \`${p.confirmation_id}\`${secondNote}\n\nWould you like me to place this order?`
       );
     }
 
