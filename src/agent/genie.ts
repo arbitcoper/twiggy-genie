@@ -18,12 +18,12 @@ export function isUnambiguousApproval(text: string): boolean {
   if (!trimmed || trimmed.includes("?")) return false;
   const lower = trimmed.toLowerCase().replace(/[.!]+$/g, "").trim();
 
-  // Reject any conditional, negative, question, or edit intent
+  // Reject any conditional, negative, question, or edit intent (English + Hinglish)
   const disqualifiers =
-    /\b(if|unless|but|wait|hold|change|swap|replace|remove|delete|add|address|deliver\s+to|instead|when|after|maybe|eta|how\s+long|minutes?|price|cost|total|actually|no|nope|don'?t|not\s+yet|cancel|stop|what|why|where|which|can\s+you|could\s+you)\b/;
+    /\b(if|unless|but|wait|hold|change|swap|replace|remove|delete|add|address|deliver\s+to|instead|when|after|maybe|eta|how\s+long|minutes?|price|cost|total|actually|no|nope|don'?t|not\s+yet|cancel|stop|what|why|where|which|can\s+you|could\s+you|nahi|nahin|mat|ruko|rehne\s+do|badal|kitna|kitne|kab|kya|lekin|agar|par)\b/;
   if (disqualifiers.test(lower)) return false;
 
-  return /^(?:yes|yep|yeah|sure|ok|okay|confirm|confirm\s+(?:the\s+|my\s+)?order|place\s+(?:the\s+|my\s+)?order|go\s+ahead|proceed|submit\s+(?:the\s+|my\s+)?order|yes,?\s*(?:please\s+)?(?:confirm|place|go\s+ahead|proceed)(?:\s+(?:the\s+|my\s+)?order)?|ok(?:ay)?,?\s*(?:confirm|place|go\s+ahead|proceed)(?:\s+(?:the\s+|my\s+)?order)?)$/.test(
+  return /^(?:yes|yep|yeah|sure|ok|okay|confirm|confirm\s+(?:the\s+|my\s+)?order|place\s+(?:the\s+|my\s+)?order|go\s+ahead|proceed|submit\s+(?:the\s+|my\s+)?order|yes,?\s*(?:please\s+)?(?:confirm|place|go\s+ahead|proceed)(?:\s+(?:the\s+|my\s+)?order)?|ok(?:ay)?,?\s*(?:confirm|place|go\s+ahead|proceed)(?:\s+(?:the\s+|my\s+)?order)?|haa+n?|han|ji|haa+n?\s+ji|bilkul|theek\s+hai|thik\s+hai|kar\s+do|kardo|(?:haa+n?|han|ji|ok(?:ay)?|yes)?,?\s*(?:order\s+)?(?:confirm|place)\s+(?:kar\s+do|kardo))$/.test(
     lower
   );
 }
@@ -720,6 +720,22 @@ export class GenieAgent {
           // POST /api/orders/confirmations/:id/ack so dropped SSE connections never
           // allow a later "yes" to place an order from an unseen prompt.
         }
+      }
+
+      // Never let the assistant claim an order was placed/confirmed if place_order failed
+      // and no place_order succeeded in this turn.
+      const placeSucceeded = res.toolTrace.some((t) => t.tool === "place_order" && t.ok);
+      const placeFailed = res.toolTrace.some((t) => t.tool === "place_order" && !t.ok);
+      const falselyClaimedPlaced =
+        /\border\s+(?:has\s+been\s+|is\s+)?(?:placed|confirmed)\b|\border\s+(?:confirm|place)\s+ho\s+(?:gaya|chuka)\s+hai\b|\byour\s+order\s+is\s+on\s+its\s+way\b/i.test(
+          res.reply
+        );
+      if (placeFailed && !placeSucceeded && falselyClaimedPlaced) {
+        const lastBlock = [...res.toolTrace]
+          .reverse()
+          .find((t) => t.tool === "place_order" && !t.ok)?.resultSummary;
+        const cleanNotice = `⚠️ **Order was NOT placed.** ${lastBlock || "Please explicitly confirm the active preview before placing the order."}`;
+        res.reply = cleanNotice;
       }
       return res;
     };

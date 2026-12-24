@@ -326,3 +326,46 @@ test("Transcript bug 10: Hinglish 'haa' to budget-increase prompt unlocks >₹50
     sim.stopAll();
   }
 });
+
+test("Transcript bug 11: Hinglish 'haa' unambiguously confirms presented preview; blocked place_order cannot claim success", async () => {
+  const { agent, commerce, makeUser, sim, db } = setup();
+  const user = makeUser({ budget: 1000 });
+  commerce.addToCart(user, { dish_id: "D0001", quantity: 1 });
+  const prev = commerce.previewOrder(user);
+  db.confirmations.get(prev.confirmation_id)!.presented = true;
+  const restore1 = mockGemini([
+    [{ functionCall: { name: "place_order", args: { confirmation_id: prev.confirmation_id } } }],
+    [{ text: "Aapka order confirm ho gaya hai! Order place ho chuka hai." }],
+  ]);
+
+  try {
+    // 1. Ambiguous message ("hmm maybe") where place_order is blocked -> reply MUST NOT claim order was placed
+    const blockedRes = await agent.run(user, [
+      { role: "assistant", content: `Preview ready: ${prev.confirmation_id}` },
+      { role: "user", content: "hmm maybe" },
+    ]);
+    assert.equal(blockedRes.toolTrace[0].ok, false);
+    assert.match(blockedRes.reply, /NOT placed/i);
+    assert.equal(commerce.listOrders(user).orders.length, 0);
+  } finally {
+    restore1();
+  }
+
+  // 2. Hinglish "haa" on presented preview -> places exactly 1 order
+  const restore2 = mockGemini([
+    [{ functionCall: { name: "place_order", args: { confirmation_id: prev.confirmation_id } } }],
+    [{ text: "Aapka order confirm ho gaya hai!" }],
+  ]);
+
+  try {
+    const okRes = await agent.run(user, [
+      { role: "assistant", content: `Preview ready: ${prev.confirmation_id}` },
+      { role: "user", content: "haa" },
+    ]);
+    assert.equal(okRes.toolTrace[0].ok, true, okRes.toolTrace[0].resultSummary);
+    assert.equal(commerce.listOrders(user).orders.length, 1);
+  } finally {
+    restore2();
+    sim.stopAll();
+  }
+});
