@@ -306,7 +306,7 @@ test("Fix 3: official MCP SDK receives actionable isError payloads without -3260
         name: "place_order",
         arguments: {
           confirmation_id: prev.confirmation_id,
-          second_confirmation_id: prev.second_confirmation_id,
+          second_confirmation_id: missing2.details!.second_confirmation_id!,
         },
       })
     );
@@ -328,6 +328,7 @@ test("Fix 3: official MCP SDK receives actionable isError payloads without -3260
     await client.close();
   } finally {
     simulator.stopAll();
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
