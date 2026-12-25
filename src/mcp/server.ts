@@ -250,7 +250,7 @@ export function createUserMcpServer(commerce: CommerceService, user: UserProfile
     "preview_order",
     {
       description:
-        "Preview the authenticated user's order and return a one-time, expiring confirmation_id required by place_order. Orders above ₹2,000 also return a second_confirmation_id.",
+        "Preview the authenticated user's order and return a one-time, expiring confirmation_id required by place_order. For orders above ₹2,000, second_confirmation_id is withheld until the first place_order approval call.",
       inputSchema: {
         delivery_address: z
           .string()
@@ -276,7 +276,7 @@ export function createUserMcpServer(commerce: CommerceService, user: UserProfile
     },
     async ({ delivery_address }) => {
       try {
-        return okResult(commerce.previewOrder(user, delivery_address));
+        return okResult(commerce.previewOrder(user, delivery_address, { channel: "mcp" }));
       } catch (err) {
         return errResult(err);
       }
@@ -288,7 +288,7 @@ export function createUserMcpServer(commerce: CommerceService, user: UserProfile
     "place_order",
     {
       description:
-        "Place the order using a valid, unexpired confirmation_id from preview_order. Orders above ₹2,000 also require second_confirmation_id.",
+        "Place the order using a valid, unexpired confirmation_id from preview_order. For orders above ₹2,000, call first with confirmation_id alone to record stage 1 and obtain second_confirmation_id (returns SECOND_CONFIRMATION_REQUIRED); after separate user approval, call again with both IDs.",
       inputSchema: {
         confirmation_id: z.string().min(1).describe("Unexpired confirmation_id returned by preview_order."),
         second_confirmation_id: z.string().optional().describe("Required when order total exceeds ₹2,000."),
@@ -301,7 +301,7 @@ export function createUserMcpServer(commerce: CommerceService, user: UserProfile
     },
     async (args) => {
       try {
-        return okResult(commerce.placeOrder(user, args));
+        return okResult(commerce.placeOrder(user, args, { channel: "mcp" }));
       } catch (err) {
         return errResult(err);
       }

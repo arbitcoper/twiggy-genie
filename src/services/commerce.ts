@@ -622,7 +622,11 @@ export class CommerceService {
     };
   }
 
-  public previewOrder(user: UserProfile, deliveryAddress?: string, options?: { allow_over_budget?: boolean }) {
+  public previewOrder(
+    user: UserProfile,
+    deliveryAddress?: string,
+    options?: { allow_over_budget?: boolean; channel?: "default" | "mcp" }
+  ) {
     const cart = this.computeCartTotals(this.db.getOrCreateCart(user.id), user);
     if (cart.items.length === 0 || !cart.restaurantId) {
       throw new CommerceError("Your cart is empty. Add at least one dish before previewing.", 400, "EMPTY_CART");
@@ -708,13 +712,16 @@ export class CommerceService {
     };
     this.db.confirmations.set(confirmationId, record);
 
+    const hideSecondProof = secondConfirmRequired && options?.channel === "mcp";
     return {
       confirmation_id: confirmationId,
       expires_at: new Date(record.expiresAt).toISOString(),
       requires_second_confirmation: secondConfirmRequired,
-      second_confirmation_id: secondConfirmationId ?? null,
+      second_confirmation_id: hideSecondProof ? null : (secondConfirmationId ?? null),
       warning: secondConfirmRequired
-        ? `Order total is ₹${cart.total} (above ₹${CONFIG.highValueThreshold}). Explicit second confirmation is required: pass both confirmation_id and second_confirmation_id after the user confirms again.`
+        ? hideSecondProof
+          ? `Order total is ₹${cart.total} (above ₹${CONFIG.highValueThreshold}). Two separate approvals are required. Call place_order with confirmation_id to record the first approval and receive the second confirmation proof and prompt.`
+          : `Order total is ₹${cart.total} (above ₹${CONFIG.highValueThreshold}). Explicit second confirmation is required: pass both confirmation_id and second_confirmation_id after the user confirms again.`
         : null,
       delivery_address: safeAddress,
       restaurant_id: cart.restaurantId,
@@ -781,7 +788,8 @@ export class CommerceService {
       second_confirmation_id?: string;
       delivery_address?: string;
       allow_over_budget?: boolean;
-    }
+    },
+    options?: { channel?: "default" | "mcp" }
   ) {
     const conf = this.db.confirmations.get(input.confirmation_id?.trim());
     if (!conf || conf.userId !== user.id) {
@@ -853,8 +861,74 @@ export class CommerceService {
       throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
     }
 
+    const rest = this.db.restaurants.get(cart.restaurantId);
+    if (!rest) {
+      throw new CommerceError("Restaurant not found.", 404, "RESTAURANT_NOT_FOUND");
+    }
+    const openCheck = checkRestaurantOpen(rest);
+    if (!openCheck.ok) {
+      throw new CommerceError(openCheck.message!, 400, openCheck.code, openCheck.details);
+    }
+
     if (conf.requiresSecondConfirmation) {
-      if (
+      if (options?.channel === "mcp") {
+        const providedSecond = input.second_confirmation_id?.trim();
+        if (conf.approvalStage < 1) {
+          if (providedSecond) {
+            throw new CommerceError(
+              "First approval step must be completed before supplying second_confirmation_id.",
+              400,
+              "SECOND_CONFIRMATION_REQUIRED",
+              {
+                confirmation_id: conf.confirmationId,
+                approval_stage: 0,
+                total: cart.total,
+                threshold: CONFIG.highValueThreshold,
+                requires_second_confirmation: true,
+              }
+            );
+          }
+          conf.approvalStage = 1;
+          this.db.persist();
+          throw new CommerceError(
+            `First approval recorded. Order total ₹${cart.total} exceeds ₹${CONFIG.highValueThreshold}. Ask the user to confirm a second time, then call place_order again with both confirmation_id and second_confirmation_id.`,
+            409,
+            "SECOND_CONFIRMATION_REQUIRED",
+            {
+              confirmation_id: conf.confirmationId,
+              second_confirmation_id: conf.secondConfirmationId,
+              approval_stage: 1,
+              total: cart.total,
+              threshold: CONFIG.highValueThreshold,
+              requires_second_confirmation: true,
+            }
+          );
+        }
+        // Stage >= 1: replaying the first call (no second proof) returns the same 2nd prompt and places 0 orders
+        if (!providedSecond) {
+          throw new CommerceError(
+            `Second approval still required. Order total ₹${cart.total} exceeds ₹${CONFIG.highValueThreshold}. Ask the user to confirm a second time, then call place_order again with both confirmation_id and second_confirmation_id.`,
+            409,
+            "SECOND_CONFIRMATION_REQUIRED",
+            {
+              confirmation_id: conf.confirmationId,
+              second_confirmation_id: conf.secondConfirmationId,
+              approval_stage: conf.approvalStage,
+              total: cart.total,
+              threshold: CONFIG.highValueThreshold,
+              requires_second_confirmation: true,
+            }
+          );
+        }
+        if (providedSecond !== conf.secondConfirmationId) {
+          throw new CommerceError(
+            "Invalid second_confirmation_id for this confirmation.",
+            400,
+            "INVALID_SECOND_CONFIRMATION",
+            { total: cart.total, threshold: CONFIG.highValueThreshold }
+          );
+        }
+      } else if (
         !input.second_confirmation_id ||
         input.second_confirmation_id.trim() !== conf.secondConfirmationId
       ) {
@@ -865,15 +939,6 @@ export class CommerceService {
           { total: cart.total, threshold: CONFIG.highValueThreshold }
         );
       }
-    }
-
-    const rest = this.db.restaurants.get(cart.restaurantId);
-    if (!rest) {
-      throw new CommerceError("Restaurant not found.", 404, "RESTAURANT_NOT_FOUND");
-    }
-    const openCheck = checkRestaurantOpen(rest);
-    if (!openCheck.ok) {
-      throw new CommerceError(openCheck.message!, 400, openCheck.code, openCheck.details);
     }
 
     conf.used = true;

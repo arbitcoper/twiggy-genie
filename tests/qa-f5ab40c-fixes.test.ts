@@ -249,7 +249,12 @@ test("Fix 3: official MCP SDK receives actionable isError payloads without -3260
     const parseError = (res: Awaited<ReturnType<typeof client.callTool>>) => {
       assert.equal(res.isError, true);
       const txt = (res.content as Array<{ text?: string }>)[0]?.text ?? "{}";
-      return JSON.parse(txt) as { ok: boolean; code: string; error: string };
+      return JSON.parse(txt) as {
+        ok: boolean;
+        code: string;
+        error: string;
+        details?: { second_confirmation_id?: string } | null;
+      };
     };
 
     // Allergen conflict (nonveg D0002 or peanut dish)
@@ -271,23 +276,25 @@ test("Fix 3: official MCP SDK receives actionable isError payloads without -3260
     assert.notEqual(prevRes.isError, true);
     const prev = prevRes.structuredContent as {
       confirmation_id: string;
-      second_confirmation_id: string;
+      second_confirmation_id: string | null;
       total: number;
     };
     assert.equal(prev.total, 2521);
+    assert.equal(prev.second_confirmation_id, null);
 
-    // Missing second code -> SECOND_CONFIRMATION_REQUIRED (NOT -32602!)
+    // First approval call records stage 1 and returns SECOND_CONFIRMATION_REQUIRED with proof (NOT -32602!)
     const missing2 = parseError(
       await client.callTool({ name: "place_order", arguments: { confirmation_id: prev.confirmation_id } })
     );
     assert.equal(missing2.code, "SECOND_CONFIRMATION_REQUIRED");
+    assert.ok(missing2.details?.second_confirmation_id);
 
-    // Supplying both codes places 1 order
+    // Separate second approval supplying both codes places 1 order
     const placedRes = await client.callTool({
       name: "place_order",
       arguments: {
         confirmation_id: prev.confirmation_id,
-        second_confirmation_id: prev.second_confirmation_id,
+        second_confirmation_id: missing2.details!.second_confirmation_id!,
       },
     });
     assert.notEqual(placedRes.isError, true);
