@@ -506,7 +506,7 @@ input, select, textarea {
 
 /* Tool trace */
 .trace-list {
-  margin-top: 6px;
+  margin-bottom: 5px;
   display: flex;
   flex-direction: column;
   gap: 5px;
