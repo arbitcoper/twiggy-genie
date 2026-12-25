@@ -22,20 +22,66 @@ import { buildSystemPrompt } from "./system-prompt.js";
 export function isUnambiguousApproval(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed || trimmed.includes("?")) return false;
-  const lower = trimmed.toLowerCase().replace(/[.!]+$/g, "").trim();
+  const lower = trimmed.toLowerCase().replace(/’/g, "'").replace(/[.!]+$/g, "").trim();
 
   // Reject any conditional, negative, question, or edit intent (English + Hinglish)
   const disqualifiers =
-    /\b(if|unless|but|wait|hold|change|swap|replace|remove|delete|add|address|deliver\s+to|instead|when|after|maybe|eta|how\s+long|minutes?|price|cost|total|actually|no|nope|don'?t|not\s+yet|cancel|stop|what|why|where|which|can\s+you|could\s+you|nahi|nahin|mat|ruko|rehne\s+do|badal|kitna|kitne|kab|kya|lekin|agar|par)\b/;
+    /\b(if|unless|but|wait|hold|change|swap|replace|remove|delete|add|address|deliver\s+to|instead|when|after|maybe|eta|how\s+long|minutes?|price|cost|total|actually|no|nope|don'?t|do\s+not|not\s+yet|cancel|stop|what|why|where|which|can\s+you|could\s+you|nahi|nahin|mat|ruko|rehne\s+do|badal|kitna|kitne|kab|kya|lekin|agar|par)\b/;
   if (disqualifiers.test(lower)) return false;
 
-  return /^(?:yes|yep|yeah|sure|ok|okay|confirm|confirm\s+(?:the\s+|my\s+)?order|place\s+(?:the\s+|my\s+)?order|go\s+ahead|proceed|submit\s+(?:the\s+|my\s+)?order|yes,?\s*(?:please\s+)?(?:confirm|place|go\s+ahead|proceed)(?:\s+(?:the\s+|my\s+)?order)?|ok(?:ay)?,?\s*(?:confirm|place|go\s+ahead|proceed)(?:\s+(?:the\s+|my\s+)?order)?|haa+n?|han|ji|haa+n?\s+ji|bilkul|theek\s+hai|thik\s+hai|kar\s+do|kardo|(?:haa+n?|han|ji|ok(?:ay)?|yes)?,?\s*(?:order\s+)?(?:confirm|place)\s+(?:kar\s+do|kardo))$/.test(
+  return /^(?:yes|yep|yeah|sure|ok|okay|confirm|confirm\s+(?:the\s+|my\s+|this\s+)?order|place\s+(?:the\s+|my\s+|this\s+)?order|go\s+ahead|proceed|submit\s+(?:the\s+|my\s+|this\s+)?order|yes,?\s*(?:please\s+)?(?:confirm|place|go\s+ahead|proceed)(?:\s+(?:the\s+|my\s+|this\s+)?order)?|ok(?:ay)?,?\s*(?:confirm|place|go\s+ahead|proceed)(?:\s+(?:the\s+|my\s+|this\s+)?order)?|haa+n?|han|ji|haa+n?\s+ji|bilkul|theek\s+hai|thik\s+hai|kar\s+do|kardo|(?:haa+n?|han|ji|ok(?:ay)?|yes)?,?\s*(?:order\s+)?(?:confirm|place)\s+(?:kar\s*do|kardo|karo)(?:,?\s*(?:order\s+)?(?:confirm|place)\s+(?:kar\s*do|kardo|karo))?)$/.test(
     lower
   );
 }
 
+export function isExplicitDecline(text: string): boolean {
+  const lower = text.trim().toLowerCase().replace(/’/g, "'");
+  if (!lower) return false;
+  // Never treat preview requests, allergen exclusions ("no milk"), explicit order-ID cancellation,
+  // or item-removal edits as a checkout decline
+  if (isCurrentCartPreviewRequest(text)) return false;
+  if (extractExcludedAllergens(text).length > 0) return false;
+  if (/\bord-[a-z0-9]+\b/i.test(lower)) return false;
+  if (/\b(remove|delete|drop)\s+(?:one|two|three|1|2|3|an?|\d+)\b/i.test(lower)) return false;
+  if (/\b(?:how\s+much|calculate|what\s+is|tell\s+me|explain)\b/i.test(lower)) return false;
+
+  const patterns: RegExp[] = [
+    /^(?:no|nope|nah|cancel|stop|wait|hold\s+on|not\s+yet|nahi|nahin|ruko|rehne\s+do|abhi\s+nahi)\b/,
+    /\b(?:don'?t|do\s+not)\s+(?:place|confirm|submit|order)(?:\s+it|\s+the\s+order|\s+yet|\s+now)?\b/,
+    /\b(?:keep|leave|save)\s+(?:the\s+|my\s+)?cart(?:\s+for\s+later)?\b/,
+    /\b(?:abhi\s+)?order\s+mat\s+(?:karo|karna|place\s+karo)\b/,
+    /\bcart\s+mein\s+rehne\s+do\b/,
+  ];
+  return patterns.some((re) => re.test(lower));
+}
+
+export function isExplicitCancelOrderRequest(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes("?")) return false;
+  const lower = trimmed.toLowerCase().replace(/’/g, "'");
+  if (!/\bord-[a-z0-9]+\b/i.test(lower)) return false;
+  if (!/\bcancel\b/i.test(lower)) return false;
+  // Reject negations, hypotheticals, policy questions, and status-only requests
+  if (
+    /\b(do\s+not|don'?t|never|without|not|no|what\s+happens|if\s+i|can\s+i|could\s+i|would\s+i|how\s+do\s+i|policy|explain|just\s+(?:tell|show|status)|status\s+batao|mat\s+karo|mat\s+karna|nahi|nahin|rehne\s+do|keep\s+it|leave\s+it)\b/i.test(
+      lower
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function isBudgetOverrideApproval(text: string, previousAssistantText = ""): boolean {
-  const lower = text.trim().toLowerCase();
+  const lower = text.trim().toLowerCase().replace(/’/g, "'");
+  // Hard reject any negated budget-increase wording (WT-11)
+  if (
+    /\b(?:do\s+not|don'?t|never|without|no)\s+(?:raise|increase|override|lift|exceed|change)\s+(?:my\s+|the\s+)?budget\b|\bbudget\s+(?:mat|nahi|nahin)\s+(?:badha|bada)/i.test(
+      lower
+    )
+  ) {
+    return false;
+  }
   const explicitOverride =
     /\b(increase|raise|override|ignore|exceed|remove|lift|skip)\s+(?:the\s+|my\s+)?budget\b|\bproceed\s+over\s+(?:the\s+|my\s+)?budget\b|\ballow\s+over[\s-]budget\b|\bover\s+(?:the\s+|my\s+)?budget\s+is\s+(?:ok|okay|fine)\b|\bbudget\s+(?:ko\s+)?(?:badha|bada)(?:\s+do|\s+kar|\s+de)?\b|\b(?:₹|rs\.?\s*|inr\s*)?\d{2,6}\s+bhi\s+(?:theek|thik|chalta|chalega|ok|okay|fine)\b/.test(
       lower
@@ -53,7 +99,7 @@ export function isBudgetOverrideApproval(text: string, previousAssistantText = "
       /\b(proceed(?:\s+with(?:\s+this|\s+the)?\s+order)?|go\s+ahead(?:\s+with(?:\s+this|\s+the)?\s+order)?|yes|yep|yeah|ok|okay|sure|order\s+it\s+anyway|haa+n?|han|ji|bilkul|theek\s+hai|thik\s+hai|chalta\s+hai|chalega|kar\s+do|kardo)\b/.test(
         lower
       ) &&
-      !/\b(smaller|fewer|cheaper|reduce|adjust|no|don'?t|cancel|stop|nahi|nahin|mat|rehne\s+do|kam\s+kar)\b/.test(
+      !/\b(smaller|fewer|cheaper|reduce|adjust|remove|delete|drop|take\s+off|minus|no|don'?t|do\s+not|cancel|stop|nahi|nahin|mat|rehne\s+do|kam\s+kar|kam\s+karo)\b/.test(
         lower
       )
     );
@@ -733,6 +779,13 @@ export class GenieAgent {
           data = this.commerce.trackOrder(user, String(args.order_id ?? ""));
           break;
         case "cancel_order":
+          if (latestUserMessage !== undefined && !isExplicitCancelOrderRequest(latestUserMessage)) {
+            throw new CommerceError(
+              "Order was NOT cancelled because the user did not explicitly request cancellation (negations, hypotheticals, and status questions never cancel an order).",
+              400,
+              "CONFIRMATION_REQUIRED"
+            );
+          }
           data = this.commerce.cancelOrder(
             user,
             String(args.order_id ?? ""),
@@ -855,6 +908,38 @@ export class GenieAgent {
           pendingConfirmation: null,
         };
       }
+    }
+
+    // WT-01: Explicit decline revokes ALL active confirmations server-side (stage 0 & stage 1)
+    // while keeping the cart and saved profile intact. Subsequent "yes"/"haa"/"haan" cannot place anything.
+    if (isExplicitDecline(latestText)) {
+      let revoked = 0;
+      for (const conf of this.db.confirmations.values()) {
+        if (conf.userId === user.id && !conf.used) {
+          conf.used = true;
+          conf.presented = false;
+          conf.approvalStage = 0;
+          conf.secondPromptPresented = false;
+          conf.firstApprovalTurnKey = undefined;
+          revoked++;
+        }
+      }
+      if (revoked > 0) this.db.persist();
+      const cart = this.commerce.viewCart(user).cart;
+      const reply =
+        cart.items.length > 0
+          ? `No problem — I haven't placed the order and cancelled the pending confirmation. Your cart (**${cart.items.map((i) => `${i.quantity}x ${i.dishName}`).join(", ")}**, total **₹${cart.total}**) is saved for later.`
+          : "No problem — I haven't placed any order.";
+      this.emitReplyChunked(reply, callbacks);
+      return {
+        reply,
+        toolTrace: [],
+        provider: "local-action",
+        model: "decline-revoke-v1",
+        estimatedCostUsd: 0,
+        latencyMs: Date.now() - startMs,
+        pendingConfirmation: null,
+      };
     }
 
     // Track explicit user budget-override approval or bare numeric budget answer (e.g. "2000")
@@ -1686,29 +1771,258 @@ export class GenieAgent {
       };
     };
 
-    // 1. Track / cancel specific order
+    // 1. Track / cancel specific order (WT-02: require explicit positive cancel request)
     const orderMatch = latest.match(/\b(ORD-[A-Z0-9]+)\b/i);
-    if (orderMatch && /(track|status|where|cancel|eta|delivery\s+time|how\s+long|when\s+will|arrive)/i.test(lower)) {
-      const toolName = /cancel/i.test(lower) ? "cancel_order" : "track_order";
+    if (orderMatch && /(track|status|where|cancel|eta|delivery\s+time|how\s+long|when\s+will|arrive|what\s+happens)/i.test(lower)) {
+      const shouldCancel = isExplicitCancelOrderRequest(latest);
+      const toolName = shouldCancel ? "cancel_order" : "track_order";
       const exec = this.executeTool(user, toolName, { order_id: orderMatch[1].toUpperCase() }, callbacks, latest);
       toolTrace.push(exec.trace);
       if (!exec.ok) return finish((exec.data as { error: string }).error);
       const order = (exec.data as { order: { orderId: string; status: string; estimatedEtaMinutes: number } }).order;
+      if (toolName === "cancel_order") {
+        return finish(`Order **${order.orderId}** has been cancelled.`);
+      }
+      const policyNote = /cancel/i.test(lower)
+        ? ` I have **not** cancelled it. (Orders can be cancelled before they are delivered.)`
+        : "";
       return finish(
-        toolName === "cancel_order"
-          ? `Order **${order.orderId}** has been cancelled.`
-          : `Order **${order.orderId}** is currently **${order.status}** (ETA ~${order.estimatedEtaMinutes} min).`
+        `Order **${order.orderId}** is currently **${order.status}** (ETA ~${order.estimatedEtaMinutes} min).${policyNote}`
       );
     }
 
-    // 2. Cart view
-    if (/^(show|view|what'?s in)\s+(my\s+)?cart/i.test(lower)) {
+    // 2. Cart view (exact read-only)
+    if (
+      /^(show|view|what'?s in)\s+(my\s+)?cart/i.test(lower) ||
+      /\bwhat\s+is\s+in\s+my\s+cart\b|\bcart\s+ka\s+total\b/i.test(lower)
+    ) {
       const exec = this.executeTool(user, "view_cart", {}, callbacks, latest);
       toolTrace.push(exec.trace);
       const cart = (exec.data as { cart: { items: Array<{ quantity: number; dishName: string; lineTotal: number }>; total: number } }).cart;
+      const existingConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
+      if (existingConf) pendingConfirmation = existingConf;
       if (cart.items.length === 0) return finish("Your cart is empty right now. What would you like to eat?");
       const lines = cart.items.map((i) => `- ${i.quantity}x ${i.dishName} (₹${i.lineTotal})`).join("\n");
-      return finish(`Here's your cart:\n${lines}\n\nTotal: **₹${cart.total}**. Would you like to preview and place the order?`);
+      return finish(`Here's your cart:\n${lines}\n\nTotal: **₹${cart.total}**. Let me know what you'd like to do next.`);
+    }
+
+    // 2.1. WT-11: Hypothetical savings/price question (100% read-only, ZERO write calls!)
+    if (
+      /\b(how\s+much\s+would\s+i\s+save|kitna\s+save\s+hoga|bas\s+calculation\s+batao|only\s+calculate|abhi\s+kam\s+mat\s+karna|what\s+if\s+i\s+remove)\b/i.test(
+        lower
+      )
+    ) {
+      const exec = this.executeTool(user, "view_cart", {}, callbacks, latest);
+      toolTrace.push(exec.trace);
+      const cart = this.db.getOrCreateCart(user.id);
+      const existingConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
+      if (existingConf) pendingConfirmation = existingConf;
+      if (cart.items.length === 0) {
+        return finish("Your cart is currently empty (₹0). No changes were made.");
+      }
+      // Match the dish mentioned in the question against current cart lines
+      const target =
+        cart.items.find((i) => {
+          const dn = i.dishName.toLowerCase();
+          return dn.split(/\s+/).some((w) => w.length >= 4 && lower.includes(w));
+        }) ?? cart.items[0];
+      const beforePayable = computePayableTotal(
+        cart.items.reduce((s, i) => s + i.unitPrice * i.quantity, 0)
+      ).total;
+      const afterSubtotal =
+        cart.items.reduce((s, i) => s + i.unitPrice * i.quantity, 0) - target.unitPrice;
+      const afterPayable = afterSubtotal <= 0 ? 0 : computePayableTotal(afterSubtotal).total;
+      const savings = beforePayable - afterPayable;
+      return finish(
+        `Removing **1x ${target.dishName}** (unit ₹${target.unitPrice}) would bring your payable total from **₹${beforePayable}** down to **₹${afterPayable}** — saving **₹${savings}**. I have **not** modified your cart.`
+      );
+    }
+
+    // 2.1b. WT-03 / WT-08 / WT-09: Read-only fee, profile, address, hypothetical ETA, help, and comparison questions
+    // NEVER fall through into search/add/preview!
+    const preserveActiveConf = () => {
+      const existingConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
+      if (existingConf) pendingConfirmation = existingConf;
+    };
+
+    // App help: supported cities & simulated payment (WT-09)
+    if (/\b(what\s+cities|supported\s+cities|which\s+cities|cash|pay\s+cash|payment\s+method|cod|upi)\b/i.test(lower)) {
+      preserveActiveConf();
+      return finish(
+        `Twiggy Genie supports **6 cities**: **${SUPPORTED_CITIES.join(", ")}**. All orders and payments in this app are **simulated** (no real charge or cash collection happens).`
+      );
+    }
+
+    // Delivery fee & ₹498 vs ₹499 boundary explanation (WT-03 / WT-09)
+    if (
+      /\b(delivery\s+fee|explain\s+the\s+fees|fee\s+structure|free\s+delivery|498.*499|499.*498|tax\s+rate)\b/i.test(
+        lower
+      ) &&
+      !/\b(add|buy|place|swap|remove)\b/i.test(lower)
+    ) {
+      preserveActiveConf();
+      const ex498 = computePayableTotal(498);
+      const ex499 = computePayableTotal(499);
+      return finish(
+        `Every order has **5% tax** (rounded to the nearest rupee) and a **₹29 delivery fee**, which becomes **FREE at ₹499 subtotal or above**. Example: a **₹498** subtotal is **₹${ex498.total}** (₹498 + ₹${ex498.tax} tax + ₹29 delivery), while a **₹499** subtotal is **₹${ex499.total}** (₹499 + ₹${ex499.tax} tax + FREE delivery). I didn't modify your cart.`
+      );
+    }
+
+    // Account / saved dietary preference / allergy / profile change impact (WT-03)
+    if (
+      /\b(dietary\s+preference|allergies?\s+(?:are\s+)?saved|saved\s+in\s+my\s+account|profile\s+change\s+do|my\s+profile|what\s+is\s+my\s+budget|my\s+saved\s+diet)\b/i.test(
+        lower
+      )
+    ) {
+      preserveActiveConf();
+      const cart = this.db.getOrCreateCart(user.id);
+      const conflicts = cart.items.filter(
+        (i) => findAllergenConflicts(activeAllergens, i.allergens, i.dishName).length > 0
+      );
+      const conflictNote =
+        conflicts.length > 0
+          ? ` Conflicts in your cart: **${conflicts.map((c) => c.dishName).join(", ")}**.`
+          : cart.items.length > 0
+            ? ` Your current cart (${cart.items.map((i) => `${i.quantity}x ${i.dishName}`).join(", ")}) has no allergen conflicts.`
+            : "";
+      return finish(
+        `Saved profile: diet **${user.diet}**, allergens **${user.allergens.length > 0 ? user.allergens.join(", ") : "none"}**, city **${user.city}**, address **${user.address}**, budget **₹${user.budget}**.${conflictNote} No changes were made.`
+      );
+    }
+
+    // Current delivery address read-only question (WT-08)
+    if (
+      /\b(what\s+address|which\s+address|where\s+are\s+you\s+(?:going\s+to\s+)?deliver|current\s+delivery\s+address)\b/i.test(
+        lower
+      ) &&
+      !/\b(change|update|set|switch)\b/i.test(lower)
+    ) {
+      preserveActiveConf();
+      const activeConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
+      const addr = activeConf?.deliveryAddress || user.address;
+      return finish(
+        activeConf
+          ? `Your active order preview is set to deliver to **${addr}** (ETA ~${activeConf.estimatedEtaMinutes} min, total **₹${activeConf.total}**).`
+          : `Your saved delivery address is **${addr}** (${user.city}).`
+      );
+    }
+
+    // Hypothetical ETA quote for another address without changing preview/cart (WT-08)
+    const hypoMatch = latest.match(
+      /\b(?:how\s+long(?:\s+would)?\s+delivery\s+to|eta\s+(?:to|for)|delivery\s+(?:time\s+)?to)\s+([a-z][a-z\s,]{2,40}?)(?:\s+would\s+take|\s+take|\s*[.?!]|$)/i
+    );
+    if (
+      hypoMatch?.[1] &&
+      /\b(compar|don'?t\s+change|do\s+not\s+change|just\s+asking|just\s+checking|would\s+take|hypothetical)\b/i.test(
+        lower
+      )
+    ) {
+      preserveActiveConf();
+      const hypoAddr = hypoMatch[1].trim();
+      const effectiveCity = this.commerce.getEffectiveCity(user);
+      const cart = this.db.getOrCreateCart(user.id);
+      if (cart.items.length > 0 && cart.restaurantId) {
+        const rest = this.db.restaurants.get(cart.restaurantId);
+        if (rest) {
+          const coords = resolveAddressCoordinates(effectiveCity, hypoAddr);
+          const maxPrep = Math.max(...cart.items.map((i) => i.prepMinutes));
+          const distKm =
+            Math.hypot(rest.lat - coords.lat, rest.lng - coords.lng) * 111;
+          const etaEst = Math.max(15, Math.round(maxPrep + distKm * 3.5));
+          return finish(
+            `A hypothetical delivery to **${hypoAddr}** would take roughly **~${etaEst} minutes**. I have **not** changed your cart, saved address, or active preview.`
+          );
+        }
+      }
+      return finish(
+        `I can estimate delivery to **${hypoAddr}** once you have a dish in your cart. I didn't change your saved address.`
+      );
+    }
+
+    // Read-only cart comparison / spice comparison (WT-03)
+    if (
+      (/\bwhich\s+(?:of\s+)?my\s+cart\s+items?\s+is\s+(?:less|more)\s+spicy\b/i.test(lower) ||
+        /\bcompare\b/i.test(lower)) &&
+      !/\b(swap\s+it|replace\s+it)\b/i.test(lower)
+    ) {
+      const exec = this.executeTool(user, "view_cart", {}, callbacks, latest);
+      toolTrace.push(exec.trace);
+      preserveActiveConf();
+      const cart = this.db.getOrCreateCart(user.id);
+      if (cart.items.length === 0) {
+        return finish("Your cart is empty right now, so there are no items to compare.");
+      }
+      const sorted = [...cart.items].sort((a, b) => a.spiceLevel - b.spiceLevel);
+      const list = sorted
+        .map((i) => `- **${i.dishName}** (${i.quantity}x) — spice **${i.spiceLevel}/5**, ₹${i.unitPrice} each`)
+        .join("\n");
+      const mildest = sorted[0];
+      return finish(
+        `Here's the comparison of your cart (no changes made):\n${list}\n\nLeast spicy: **${mildest.dishName}** (${mildest.spiceLevel}/5).`
+      );
+    }
+
+    // Explicit dish-ID allergen lookup (e.g. "what allergens are in D0103", WT-06)
+    const dishIdQuery = latest.match(/\b(D\d{4})\b/i);
+    if (
+      dishIdQuery &&
+      /\b(allergens?|contains?|ingredients?|peanut|gluten|dairy|soy|egg|tree[\s-]?nut|safe|list(?:ed)?)\b/i.test(lower) &&
+      !/\b(add|order|replace|buy)\b/i.test(lower)
+    ) {
+      preserveActiveConf();
+      const dish = this.db.dishes.get(dishIdQuery[1].toUpperCase());
+      if (!dish) {
+        return finish(`I couldn't find dish **${dishIdQuery[1].toUpperCase()}** in the catalog. No changes were made.`);
+      }
+      const list = dish.allergens.length > 0 ? dish.allergens.join(", ") : "none listed";
+      return finish(
+        `**${dish.name}** (${dish.id}, ₹${dish.price}) lists these allergens in our catalog: **${list}**. No changes were made to your cart.`
+      );
+    }
+
+    // 2.2. WT-11: Explicit remove-one / reduce cart item (e.g. "Okay, now remove one Idli Sambar")
+    const removeMatch = lower.match(
+      /\b(?:remove|delete|drop|take\s+off|kam\s+karo?)\s+(?:(one|two|three|\d{1,2})\s+)?([a-z][a-z\s]{2,40})/i
+    );
+    if (
+      removeMatch &&
+      !/\b(all|everything|cart|budget|allergen|peanut|dairy|gluten|soy)\b/i.test(removeMatch[2]) &&
+      !/\b(if\s+i|would\s+i|how\s+much|don'?t\s+remove|do\s+not\s+remove|mat\s+hatana|kam\s+mat\s+karna)\b/i.test(lower)
+    ) {
+      const cartNow = this.db.getOrCreateCart(user.id);
+      if (cartNow.items.length > 0) {
+        const wMap: Record<string, number> = { one: 1, two: 2, three: 3 };
+        const removeQty = removeMatch[1] ? (wMap[removeMatch[1]] ?? Number(removeMatch[1])) : 1;
+        const targetWords = removeMatch[2]
+          .replace(/\b(from|my|the|cart|but|keep|please|and|do|not|raise)\b.*$/i, "")
+          .trim()
+          .split(/\s+/)
+          .filter((w) => w.length >= 3);
+        const item = cartNow.items.find((i) => {
+          const dn = i.dishName.toLowerCase();
+          return targetWords.some((w) => dn.includes(w));
+        });
+        if (item) {
+          const nextQty = Math.max(0, item.quantity - removeQty);
+          const editExec = this.executeTool(
+            user,
+            "set_cart_item_quantity",
+            { dish_id: item.dishId, quantity: nextQty },
+            callbacks,
+            latest
+          );
+          toolTrace.push(editExec.trace);
+          if (!editExec.ok) return finish((editExec.data as { error: string }).error);
+          const updatedCart = this.commerce.viewCart(user).cart;
+          if (updatedCart.items.length === 0) {
+            return finish(`Removed **${removeQty}x ${item.dishName}**. Your cart is now empty.`);
+          }
+          const lines = updatedCart.items.map((i) => `- ${i.quantity}x ${i.dishName} (₹${i.lineTotal})`).join("\n");
+          return finish(
+            `Removed **${removeQty}x ${item.dishName}**. Here's your updated cart (budget unchanged at **₹${user.budget}**):\n${lines}\n\nPayable total: **₹${updatedCart.total}**.`
+          );
+        }
+      }
     }
 
     // 2a. Preview-only request for existing cart (never search/add food or place order!)
