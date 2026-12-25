@@ -878,10 +878,6 @@ export default function App() {
 
             {messages.map((m) => (
               <div key={m.id} className={`msg-row ${m.role}`}>
-                <div className="bubble">
-                  {m.content ? renderInlineMarkdown(m.content) : sending ? "Thinking…" : ""}
-                </div>
-
                 {m.toolTrace && m.toolTrace.length > 0 && (
                   <div className="trace-list">
                     {m.toolTrace.map((t, i) => (
@@ -889,6 +885,10 @@ export default function App() {
                     ))}
                   </div>
                 )}
+
+                <div className="bubble">
+                  {m.content ? renderInlineMarkdown(m.content) : sending ? "Thinking…" : ""}
+                </div>
 
                 {m.pendingConfirmation && (
                   <div className="confirm-card">
