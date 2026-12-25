@@ -5,7 +5,7 @@ import { extractExcludedAllergens, findAllergenConflicts } from "../lib/allergen
 import { normalizeAddressForCompare } from "../lib/geo.js";
 import { computePayableTotal } from "../lib/guardrails.js";
 import { CommerceError, type CommerceService } from "../services/commerce.js";
-import type { ToolTraceEntry, UserProfile } from "../types.js";
+import type { Order, ToolTraceEntry, UserProfile } from "../types.js";
 import { buildSystemPrompt } from "./system-prompt.js";
 
 /**
@@ -59,6 +59,32 @@ export function isClearCartRequest(text: string): boolean {
   const lower = text.trim().toLowerCase().replace(/[.!]+$/g, "").trim();
   return /^(?:please\s+)?(?:clear|empty|reset|wipe)\s+(?:the\s+|my\s+)?cart$|^remove\s+(?:all|everything)(?:\s+items?)?(?:\s+from\s+(?:the\s+|my\s+)?cart)?$/.test(
     lower
+  );
+}
+
+function isCurrentCartPreviewRequest(text: string): boolean {
+  const request = text
+    .trim()
+    .replace(/[.!?]+$/, "")
+    .replace(/(?:[.,!]\s*|\s+)(?:do not|don['’]t) place (?:it|the order)(?: yet)?$/i, "")
+    .replace(/\s+(?:only|without changing anything)$/i, "")
+    .replace(/\s+and show (?:me )?(?:the )?(?:base price and (?:the )?)?(?:total payable|payable total)$/i, "");
+  return /^(?:please\s+)?(?:preview\s+(?:(?:my|the)\s+)?(?:(?:current|existing)\s+)?(?:cart|order)|show\s+(?:me\s+)?(?:a\s+|the\s+)?(?:(?:checkout|order)\s+)?preview(?:\s+of\s+(?:(?:my|the)\s+)?(?:(?:current|existing)\s+)?(?:cart|order))?)$/i.test(
+    request
+  );
+}
+
+function formatPlacedOrder(order: Order): string {
+  const items = order.items.map((item) => `${item.quantity}x ${item.dishName}`).join(", ");
+  const delivery = order.deliveryFee === 0 ? "FREE" : `₹${order.deliveryFee}`;
+  return (
+    `Order placed! **${order.orderId}**\n\n` +
+    `- **Restaurant:** ${order.restaurantName}\n` +
+    `- **Items:** ${items}\n` +
+    `- **Base/subtotal:** ₹${order.subtotal} · Tax (5%): ₹${order.tax} · Delivery: ${delivery}\n` +
+    `- **Payable total:** **₹${order.total}**\n` +
+    `- **ETA:** ~${order.estimatedEtaMinutes} min\n` +
+    `- **Delivering to:** ${order.deliveryAddress}`
   );
 }
 
@@ -140,6 +166,10 @@ export interface AgentCallbacks {
   onToken?: (chunk: string) => void;
   onTool?: (entry: ToolTraceEntry) => void;
   signal?: AbortSignal;
+}
+
+interface ToolCallbacks extends AgentCallbacks {
+  onOrderPlaced?: (order: Order) => void;
 }
 
 interface ToolDef {
@@ -352,7 +382,7 @@ export class GenieAgent {
     user: UserProfile,
     name: string,
     args: Record<string, unknown>,
-    callbacks?: AgentCallbacks,
+    callbacks?: ToolCallbacks,
     latestUserMessage?: string,
     priorPreviewId?: string | null,
     turnKey?: string,
@@ -538,11 +568,13 @@ export class GenieAgent {
             }
           }
 
-          data = this.commerce.placeOrder(user, {
+          const placed = this.commerce.placeOrder(user, {
             confirmation_id: conf.confirmationId,
             second_confirmation_id: conf.secondConfirmationId,
             delivery_address: args.delivery_address ? String(args.delivery_address) : undefined,
           });
+          data = placed;
+          callbacks?.onOrderPlaced?.(placed.order);
           break;
         }
         case "track_order":
@@ -724,32 +756,8 @@ export class GenieAgent {
             );
             res.toolTrace.push(placeExec.trace);
             if (placeExec.ok) {
-              const placed = placeExec.data as {
-                order: {
-                  orderId: string;
-                  restaurantName: string;
-                  items: Array<{ quantity: number; dishName: string; lineTotal: number }>;
-                  subtotal: number;
-                  tax: number;
-                  deliveryFee: number;
-                  total: number;
-                  estimatedEtaMinutes: number;
-                  deliveryAddress: string;
-                };
-              };
-              const o = placed.order;
-              const itemSummary = o.items
-                .map((i) => `${i.quantity}x ${i.dishName}`)
-                .join(", ");
               res.pendingConfirmation = null;
-              res.reply =
-                `Order placed! **${o.orderId}**\n\n` +
-                `- **Restaurant:** ${o.restaurantName}\n` +
-                `- **Items:** ${itemSummary}\n` +
-                `- **Base/subtotal:** ₹${o.subtotal} · Tax (5%): ₹${o.tax} · Delivery: ${o.deliveryFee === 0 ? "FREE" : `₹${o.deliveryFee}`}\n` +
-                `- **Payable total:** **₹${o.total}**\n` +
-                `- **ETA:** ~${o.estimatedEtaMinutes} min\n` +
-                `- **Delivering to:** ${o.deliveryAddress}`;
+              res.reply = formatPlacedOrder((placeExec.data as { order: Order }).order);
             } else {
               const errMsg =
                 (placeExec.data as { error?: string })?.error ??
@@ -825,14 +833,16 @@ export class GenieAgent {
       this.commerce.setSessionBudgetCap(user.id, statedCap);
     }
 
-    const systemPrompt = buildSystemPrompt(user, this.getPastDishNames(user));
-
     // Track executed tool traces and whether a mutating tool succeeded so retries never double-mutate
     let capturedTrace: ToolTraceEntry[] = [];
     let alreadyMutated = false;
-    const wrappedCallbacks: AgentCallbacks = {
+    let placedOrder: Order | undefined;
+    const wrappedCallbacks: ToolCallbacks = {
       onToken: callbacks?.onToken,
       signal: callbacks?.signal,
+      onOrderPlaced: (order) => {
+        placedOrder = order;
+      },
       onTool: (entry) => {
         capturedTrace.push(entry);
         if (
@@ -845,6 +855,28 @@ export class GenieAgent {
       },
     };
 
+    const replyAfterProviderFailure = (provider: string, model: string): AgentRunResult => {
+      const reply = placedOrder
+        ? formatPlacedOrder(placedOrder)
+        : "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
+      this.emitReplyChunked(reply, callbacks);
+      return {
+        reply,
+        toolTrace: capturedTrace,
+        provider,
+        model,
+        estimatedCostUsd: 0,
+        latencyMs: Date.now() - startMs,
+        pendingConfirmation: null,
+      };
+    };
+
+    // A cart preview needs a server confirmation record even when the model would only show the cart.
+    if (isCurrentCartPreviewRequest(latestText)) {
+      return markPresented(this.runFallback(user, history, callbacks, startMs));
+    }
+
+    const systemPrompt = buildSystemPrompt(user, this.getPastDishNames(user));
     if (CONFIG.geminiApiKey) {
       try {
         return markPresented(
@@ -856,17 +888,7 @@ export class GenieAgent {
         }
         console.warn("[GenieAgent] Gemini failed:", err instanceof Error ? err.message : err);
         if (alreadyMutated) {
-          const msg = "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
-          this.emitReplyChunked(msg, callbacks);
-          return {
-            reply: msg,
-            toolTrace: capturedTrace,
-            provider: "gemini-partial",
-            model: CONFIG.geminiModel,
-            estimatedCostUsd: 0,
-            latencyMs: Date.now() - startMs,
-            pendingConfirmation: null,
-          };
+          return replyAfterProviderFailure("gemini-partial", CONFIG.geminiModel);
         }
         capturedTrace = [];
         if (!CONFIG.openaiApiKey) {
@@ -886,17 +908,7 @@ export class GenieAgent {
         }
         console.warn("[GenieAgent] OpenAI-compat failed:", err instanceof Error ? err.message : err);
         if (alreadyMutated) {
-          const msg = "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
-          this.emitReplyChunked(msg, callbacks);
-          return {
-            reply: msg,
-            toolTrace: capturedTrace,
-            provider: "openai-compat-partial",
-            model: CONFIG.openaiModel,
-            estimatedCostUsd: 0,
-            latencyMs: Date.now() - startMs,
-            pendingConfirmation: null,
-          };
+          return replyAfterProviderFailure("openai-compat-partial", CONFIG.openaiModel);
         }
         return markPresented(this.runFallback(user, history, callbacks, startMs, err));
       }
@@ -909,7 +921,7 @@ export class GenieAgent {
     user: UserProfile,
     systemPrompt: string,
     history: ChatMessage[],
-    callbacks: AgentCallbacks | undefined,
+    callbacks: ToolCallbacks | undefined,
     startMs: number,
     priorPreviewId: string | null = null,
     turnKey = ""
@@ -1044,7 +1056,7 @@ export class GenieAgent {
     user: UserProfile,
     systemPrompt: string,
     history: ChatMessage[],
-    callbacks: AgentCallbacks | undefined,
+    callbacks: ToolCallbacks | undefined,
     startMs: number,
     priorPreviewId: string | null = null,
     turnKey = ""
@@ -1251,6 +1263,7 @@ export class GenieAgent {
 
     // 2a. Preview-only request for existing cart (never search/add food or place order!)
     if (
+      isCurrentCartPreviewRequest(latest) ||
       /\b(order\s+preview|preview\s+(?:my\s+|the\s+)?(?:current\s+|existing\s+)?(?:order|cart)|show\s+(?:me\s+)?(?:a\s+|the\s+)?(?:order\s+)?preview(?:\s+of\s+(?:my\s+|the\s+)?(?:current\s+|existing\s+)?(?:order|cart))?)\b/i.test(
         lower
       )

@@ -118,7 +118,7 @@ Run the full unit, HTTP, mocked-provider, and official MCP SDK regression suite:
 ```bash
 npm test
 ```
-Latest result: **76/76 passed** (guardrails, diet/allergen normalization, one-time exclusions, closed restaurants, prompt injection sanitization, full payable budget & free-delivery boundaries, natural-language `₹1,000` cap, preview-address & line-item ETA binding across preview/reused preview/HTTP/MCP, SSE disconnect before second-confirmation ack, same-address reuse, atomic profile updates, official MCP SDK error handling, strict fulfillment eval assertions, chat transcript guardrail fixes, Hinglish `"haa"`/`"haan"` approvals including preview-only turns, preview-only & browse-suggestion cart guards, atomic chat Stop rollback, and G3 live SSE chat + Orders panel tracking).
+Latest result: **77/77 passed** (guardrails, diet/allergen normalization, one-time exclusions, closed restaurants, prompt injection sanitization, full payable budget & free-delivery boundaries, natural-language `₹1,000` cap, preview-address & line-item ETA binding across preview/reused preview/HTTP/MCP, SSE disconnect before second-confirmation ack, same-address reuse, atomic profile updates, official MCP SDK error handling, strict fulfillment eval assertions, chat transcript guardrail fixes, Hinglish `"haa"`/`"haan"` approvals, checkout confirmations with a provider configured, order receipts after provider timeouts, preview-only & browse-suggestion cart guards, atomic chat Stop rollback, and G3 live SSE chat + Orders panel tracking).
 
 Run the reproducible 40-intent multi-turn eval suite (**reliably forces offline fallback even when `.env` contains live keys**):
 ```bash

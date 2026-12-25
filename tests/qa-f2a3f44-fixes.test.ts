@@ -217,6 +217,85 @@ test("Fallback browse suggestion request preserves cart and pending confirmation
   }
 });
 
+test("Explicit current-cart previews create a confirmation with a live provider configured", async () => {
+  const { baseUrl, db, close } = await startServer();
+  const originalKey = CONFIG.geminiApiKey;
+  const originalFetch = globalThis.fetch;
+  let providerCalls = 0;
+  CONFIG.geminiApiKey = "mock-gemini";
+  globalThis.fetch = (url, init) => {
+    if (!String(url).includes("generativelanguage.googleapis.com")) {
+      return originalFetch(url, init);
+    }
+    providerCalls++;
+    const parts = providerCalls === 1
+      ? [{ functionCall: { name: "preview_order", args: { delivery_address: "Electronic City, Bengaluru" } } }]
+      : [{ text: "Preview ready for Electronic City." }];
+    return Promise.resolve(Response.json({ candidates: [{ content: { role: "model", parts } }] }));
+  };
+
+  try {
+    const { headers } = await createProfile(baseUrl, 3000);
+    const seed = await fetch(`${baseUrl}/api/cart/items`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ dish_id: "D0001", quantity: 7 }),
+    });
+    assert.equal(seed.status, 200);
+    const preview = async (content: string) => {
+      const response = await fetch(`${baseUrl}/api/chat`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ stream: false, messages: [{ role: "user", content }] }),
+      });
+      assert.equal(response.status, 200);
+      return response.json() as Promise<{
+        reply: string;
+        cart: { items: Array<{ dishId: string; quantity: number }> };
+        toolTrace: Array<{ tool: string; ok: boolean }>;
+        pendingConfirmation: { confirmationId: string; total: number; requiresSecondConfirmation: boolean } | null;
+      }>;
+    };
+
+    for (const wording of [
+      "Preview my current cart.",
+      "Preview my cart and show the base price and total payable. Do not place it yet.",
+      "Show me the checkout preview.",
+      "Preview my order, don't place it yet.",
+    ]) {
+      const result = await preview(wording);
+      assert.equal(providerCalls, 0);
+      assert.deepEqual(result.toolTrace.map(({ tool, ok }) => [tool, ok]), [["preview_order", true]]);
+      assert.deepEqual(result.cart.items.map(({ dishId, quantity }) => [dishId, quantity]), [["D0001", 7]]);
+      assert.ok(result.pendingConfirmation);
+      assert.equal(result.pendingConfirmation.total, 2521);
+      assert.equal(result.pendingConfirmation.requiresSecondConfirmation, true);
+      assert.match(result.reply, /Payable total/);
+      const record = db.confirmations.get(result.pendingConfirmation.confirmationId);
+      assert.equal(record?.presented, true);
+      assert.equal(record.approvalStage, 0);
+      assert.equal(record.secondPromptPresented ?? false, false);
+    }
+
+    // A request that names a different delivery address still goes through the provider.
+    const alternate = await preview("Preview my cart for delivery to Electronic City, Bengaluru.");
+    assert.equal(providerCalls, 2);
+    assert.ok(alternate.pendingConfirmation);
+    assert.equal(
+      db.confirmations.get(alternate.pendingConfirmation.confirmationId)?.deliveryAddress,
+      "Electronic City, Bengaluru"
+    );
+    const { orders } = (await (await fetch(`${baseUrl}/api/orders`, { headers })).json()) as {
+      orders: unknown[];
+    };
+    assert.deepEqual(orders, []);
+  } finally {
+    CONFIG.geminiApiKey = originalKey;
+    globalThis.fetch = originalFetch;
+    await close();
+  }
+});
+
 test("Hinglish 'haa' and 'haan' complete checkout even when model calls only preview_order", async () => {
   const { baseUrl, close } = await startServer();
 

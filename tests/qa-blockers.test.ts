@@ -231,59 +231,67 @@ test("Blocker 2: ₹2000 needs 1 approval; ₹2001/₹2521 needs 2 separate appr
   sim.stopAll();
 });
 
-test("Blocker 2b: mocked provider timeout after place_order preserves toolTrace and does not replay", async () => {
-  const { commerce, agent, makeUser, sim } = setup();
-  const user = makeUser({ budget: 1000 });
-  commerce.addToCart(user, { dish_id: "D0001", quantity: 1 });
-  const preview = commerce.previewOrder(user);
-  (commerce as unknown as { db: { confirmations: Map<string, { presented: boolean }> } }).db.confirmations.get(preview.confirmation_id)!.presented = true;
+test("Blocker 2b: provider timeout after placement returns the committed order receipt", async () => {
+  for (const provider of ["gemini", "openai-compat"] as const) {
+    const { commerce, agent, makeUser, sim } = setup();
+    const user = makeUser({ budget: 1000 });
+    commerce.addToCart(user, { dish_id: "D0001", quantity: 1 });
+    const preview = commerce.previewOrder(user);
+    (commerce as unknown as { db: { confirmations: Map<string, { presented: boolean }> } })
+      .db.confirmations.get(preview.confirmation_id)!.presented = true;
 
-  const origKey = CONFIG.geminiApiKey;
-  const origOai = CONFIG.openaiApiKey;
-  const origFetch = globalThis.fetch;
-  let calls = 0;
+    const origKey = CONFIG.geminiApiKey;
+    const origOai = CONFIG.openaiApiKey;
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    let streamedReply = "";
 
-  try {
-    (CONFIG as { geminiApiKey: string }).geminiApiKey = "mock-gemini-key";
-    (CONFIG as { openaiApiKey: string }).openaiApiKey = "";
-    globalThis.fetch = (async () => {
-      calls++;
-      if (calls === 1) {
-        return new Response(
-          JSON.stringify({
-            candidates: [
-              {
-                content: {
-                  role: "model",
-                  parts: [
-                    {
-                      functionCall: {
-                        name: "place_order",
-                        args: { confirmation_id: preview.confirmation_id },
-                      },
-                    },
-                  ],
+    try {
+      CONFIG.geminiApiKey = provider === "gemini" ? "mock-gemini" : "";
+      // Also configure the fallback for the Gemini case so a retry would be visible.
+      CONFIG.openaiApiKey = "mock-openai";
+      globalThis.fetch = async (url) => {
+        assert.equal(String(url).includes("generativelanguage.googleapis.com"), provider === "gemini");
+        calls++;
+        if (calls > 1) throw new DOMException("Simulated timeout after order write", "TimeoutError");
+
+        const args = { confirmation_id: preview.confirmation_id };
+        return Response.json(provider === "gemini"
+          ? { candidates: [{ content: { role: "model", parts: [{ functionCall: { name: "place_order", args } }] } }] }
+          : {
+              choices: [{
+                message: {
+                  role: "assistant",
+                  tool_calls: [{
+                    id: "tool-place",
+                    type: "function",
+                    function: { name: "place_order", arguments: JSON.stringify(args) },
+                  }],
                 },
-              },
-            ],
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        );
-      }
-      throw new Error("Simulated timeout after order write");
-    }) as typeof fetch;
+              }],
+            });
+      };
 
-    const res = await agent.run(user, [{ role: "user", content: "Yes, confirm" }]);
-    assert.equal(res.provider, "gemini-partial");
-    assert.equal(res.toolTrace.length, 1);
-    assert.equal(res.toolTrace[0].tool, "place_order");
-    assert.equal(res.toolTrace[0].ok, true);
-    assert.equal(commerce.listOrders(user).orders.length, 1);
-  } finally {
-    globalThis.fetch = origFetch;
-    (CONFIG as { geminiApiKey: string }).geminiApiKey = origKey;
-    (CONFIG as { openaiApiKey: string }).openaiApiKey = origOai;
-    sim.stopAll();
+      const result = await agent.run(user, [{ role: "user", content: "haan" }], {
+        onToken: (chunk) => { streamedReply += chunk; },
+      });
+      const { orders } = commerce.listOrders(user);
+      assert.equal(calls, 2, provider);
+      assert.equal(orders.length, 1, provider);
+      assert.equal(commerce.viewCart(user).cart.items.length, 0, provider);
+      assert.equal(result.provider, `${provider}-partial`);
+      assert.deepEqual(result.toolTrace.map(({ tool, ok }) => [tool, ok]), [["place_order", true]]);
+      assert.equal(result.pendingConfirmation, null);
+      assert.ok(result.reply.includes(orders[0].orderId), provider);
+      assert.match(result.reply, /Payable total:.*₹389/);
+      assert.match(result.reply, /MG Road, Bengaluru/);
+      assert.equal(streamedReply, result.reply);
+    } finally {
+      globalThis.fetch = origFetch;
+      CONFIG.geminiApiKey = origKey;
+      CONFIG.openaiApiKey = origOai;
+      sim.stopAll();
+    }
   }
 });
 
