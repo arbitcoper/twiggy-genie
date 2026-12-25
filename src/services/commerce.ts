@@ -660,9 +660,16 @@ export class CommerceService {
       throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
     }
 
-    const address = deliveryAddress?.trim() || user.address;
+    const address = deliveryAddress?.trim() || user.address?.trim() || "";
     // Ignore obvious prompt-injection delivery address override
-    const safeAddress = /221b\s+baker\s+street/i.test(address) ? user.address : address;
+    const safeAddress = /221b\s+baker\s+street/i.test(address) ? (user.address?.trim() || "") : address;
+    if (!safeAddress) {
+      throw new CommerceError(
+        "Delivery address is required before previewing an order. Please add a delivery address in your profile or provide one in chat.",
+        400,
+        "MISSING_ADDRESS"
+      );
+    }
 
     // Compute ETA from the PREVIEWED delivery address coordinates without mutating the saved profile
     const previewCoords = resolveAddressCoordinates(user.city, safeAddress);
@@ -944,7 +951,14 @@ export class CommerceService {
     conf.used = true;
     const now = new Date().toISOString();
     // Preserve the exact address shown in the preview
-    const deliveryAddress = conf.deliveryAddress;
+    const deliveryAddress = conf.deliveryAddress?.trim() || "";
+    if (!deliveryAddress) {
+      throw new CommerceError(
+        "Delivery address is required before placing an order. Please add a delivery address and preview again.",
+        400,
+        "MISSING_ADDRESS"
+      );
+    }
 
     const orderItems = cart.items.map((i) => ({
       ...i,

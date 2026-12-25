@@ -1208,15 +1208,21 @@ function ProfileModal({
   const [allergens, setAllergens] = useState(user.allergens.join(", "));
   const [budget, setBudget] = useState(String(user.budget));
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
+    setSaveError("");
+    if (!address.trim()) {
+      setSaveError("Delivery address cannot be empty.");
+      return;
+    }
     setSaving(true);
     try {
       const res = await api.updateProfile({
         diet,
         city,
-        address,
+        address: address.trim(),
         allergens: allergens
           .split(",")
           .map((s) => s.trim())
@@ -1224,6 +1230,8 @@ function ProfileModal({
         budget: Number(budget) || 500,
       });
       onSaved(res.user);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "Could not save profile.");
     } finally {
       setSaving(false);
     }
@@ -1233,6 +1241,7 @@ function ProfileModal({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <h3 style={{ marginBottom: 14 }}>Dietary Profile & Address</h3>
+        {saveError && <div className="alert-err">{saveError}</div>}
         <form onSubmit={save}>
           <div className="field-row">
             <div className="field">
@@ -1267,7 +1276,7 @@ function ProfileModal({
             </div>
             <div className="field">
               <label>Address</label>
-              <input value={address} onChange={(e) => setAddress(e.target.value)} />
+              <input required value={address} onChange={(e) => setAddress(e.target.value)} />
             </div>
           </div>
           <div style={{ display: "flex", gap: 8, marginTop: 12 }}>

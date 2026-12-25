@@ -154,3 +154,19 @@ test("QA#9 & #10: city validation rejects unsupported cities and address changes
   const ec = resolveAddressCoordinates("Bengaluru", "Electronic City, Bengaluru");
   assert.notDeepEqual(mg, ec);
 });
+
+test("Empty delivery address is rejected at previewOrder and placeOrder (MISSING_ADDRESS)", () => {
+  const { commerce, makeUser, sim } = setup();
+  const user = makeUser({ address: "", budget: 1000 });
+  commerce.addToCart(user, { dish_id: "D0001", quantity: 1 });
+
+  assert.throws(
+    () => commerce.previewOrder(user),
+    (err: unknown) => err instanceof Error && (err as { code?: string }).code === "MISSING_ADDRESS"
+  );
+  // Providing an explicit address override still succeeds without mutating profile
+  const prev = commerce.previewOrder(user, "MG Road, Bengaluru");
+  assert.equal(prev.delivery_address, "MG Road, Bengaluru");
+  assert.equal(user.address, "");
+  sim.stopAll();
+});

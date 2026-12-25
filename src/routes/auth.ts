@@ -189,7 +189,12 @@ export function createAuthRouter(db: DataStore): Router {
       }
     }
     if (parsed.data.address !== undefined) {
-      nextAddress = parsed.data.address.trim();
+      const trimmedAddress = parsed.data.address.trim();
+      if (!trimmedAddress) {
+        res.status(400).json({ error: "Delivery address cannot be empty." });
+        return;
+      }
+      nextAddress = trimmedAddress;
       const coords = resolveAddressCoordinates(nextCity, nextAddress);
       nextLat = coords.lat;
       nextLng = coords.lng;
