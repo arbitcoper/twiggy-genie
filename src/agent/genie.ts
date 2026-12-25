@@ -768,6 +768,21 @@ export class GenieAgent {
         }
       }
 
+      // Never let the assistant claim an order was placed/confirmed if place_order failed
+      // and no place_order succeeded in this turn (run BEFORE emitting any 2nd-confirm prompt).
+      const placeSucceeded = res.toolTrace.some((t) => t.tool === "place_order" && t.ok);
+      const placeFailed = res.toolTrace.some((t) => t.tool === "place_order" && !t.ok);
+      const falselyClaimedPlaced =
+        /\border\s+(?:has\s+been\s+|is\s+)?(?:placed|confirmed)\b|\border\s+(?:confirm|place)\s+ho\s+(?:gaya|chuka)\s+hai\b|\byour\s+order\s+is\s+on\s+its\s+way\b/i.test(
+          res.reply
+        );
+      if (placeFailed && !placeSucceeded && falselyClaimedPlaced) {
+        const lastBlock = [...res.toolTrace]
+          .reverse()
+          .find((t) => t.tool === "place_order" && !t.ok)?.resultSummary;
+        res.reply = `⚠️ **Order was NOT placed.** ${lastBlock || "Please explicitly confirm the active preview before placing the order."}`;
+      }
+
       if (priorPreviewId) {
         const conf = this.db.confirmations.get(priorPreviewId);
         if (conf && !conf.used && conf.requiresSecondConfirmation) {
@@ -780,7 +795,13 @@ export class GenieAgent {
             if (!hasVisibleSecondConfirmPrompt(res.reply, conf.total)) {
               const addendum = `\n\n⚠️ **Second confirmation required:** This high-value order is **₹${conf.total.toLocaleString("en-IN")}** (above ₹${CONFIG.highValueThreshold.toLocaleString("en-IN")}). Please confirm a second time to place the order.`;
               res.reply = (res.reply.trim() + addendum).trim();
-              callbacks?.onToken?.(addendum);
+              if (!placeFailedInTurn && res.provider !== "local-deterministic") {
+                callbacks?.onToken?.(addendum);
+              }
+            }
+            if (placeFailedInTurn && !receiptStreamed && res.provider !== "local-deterministic") {
+              this.emitReplyChunked(res.reply, callbacks);
+              receiptStreamed = true;
             }
             res.pendingConfirmation = {
               confirmationId: conf.confirmationId,
@@ -805,28 +826,20 @@ export class GenieAgent {
         }
       }
 
-      // Always build successful checkout receipts from the committed Order so chat text
-      // and spoken replies always include the stored orderId and exact payable total
-      // regardless of provider wording.
+      // Always build successful checkout receipts from the committed Order so chat text,
+      // SSE token streams, and spoken replies always include the stored orderId and exact
+      // payable total regardless of provider wording.
       if (placedOrder) {
         res.reply = formatPlacedOrder(placedOrder);
         res.pendingConfirmation = null;
+        if (!receiptStreamed && res.provider !== "local-deterministic") {
+          this.emitReplyChunked(res.reply, callbacks);
+          receiptStreamed = true;
+        }
       }
-
-      // Never let the assistant claim an order was placed/confirmed if place_order failed
-      // and no place_order succeeded in this turn.
-      const placeSucceeded = res.toolTrace.some((t) => t.tool === "place_order" && t.ok);
-      const placeFailed = res.toolTrace.some((t) => t.tool === "place_order" && !t.ok);
-      const falselyClaimedPlaced =
-        /\border\s+(?:has\s+been\s+|is\s+)?(?:placed|confirmed)\b|\border\s+(?:confirm|place)\s+ho\s+(?:gaya|chuka)\s+hai\b|\byour\s+order\s+is\s+on\s+its\s+way\b/i.test(
-          res.reply
-        );
-      if (placeFailed && !placeSucceeded && falselyClaimedPlaced) {
-        const lastBlock = [...res.toolTrace]
-          .reverse()
-          .find((t) => t.tool === "place_order" && !t.ok)?.resultSummary;
-        const cleanNotice = `⚠️ **Order was NOT placed.** ${lastBlock || "Please explicitly confirm the active preview before placing the order."}`;
-        res.reply = cleanNotice;
+      if (placeFailed && !placeSucceeded && !receiptStreamed && res.provider !== "local-deterministic") {
+        this.emitReplyChunked(res.reply, callbacks);
+        receiptStreamed = true;
       }
       return res;
     };
@@ -845,14 +858,24 @@ export class GenieAgent {
     let capturedTrace: ToolTraceEntry[] = [];
     let alreadyMutated = false;
     let placedOrder: Order | undefined;
+    let placeFailedInTurn = false;
+    let receiptStreamed = false;
     const wrappedCallbacks: ToolCallbacks = {
-      onToken: callbacks?.onToken,
+      onToken: (chunk) => {
+        // Suppress raw provider prose after place_order succeeds or fails so wrong totals
+        // (e.g. ₹999) or fake "order placed" claims never leak into SSE token events.
+        if (placedOrder || placeFailedInTurn) return;
+        callbacks?.onToken?.(chunk);
+      },
       signal: callbacks?.signal,
       onOrderPlaced: (order) => {
         placedOrder = order;
       },
       onTool: (entry) => {
         capturedTrace.push(entry);
+        if (entry.tool === "place_order" && !entry.ok) {
+          placeFailedInTurn = true;
+        }
         if (
           entry.ok &&
           ["add_to_cart", "set_cart_item_quantity", "place_order", "cancel_order"].includes(entry.tool)
@@ -868,6 +891,7 @@ export class GenieAgent {
         ? formatPlacedOrder(placedOrder)
         : "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
       this.emitReplyChunked(reply, callbacks);
+      receiptStreamed = true;
       return {
         reply,
         toolTrace: capturedTrace,
