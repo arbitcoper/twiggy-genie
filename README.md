@@ -87,10 +87,18 @@ All 8 tools publish both `inputSchema` and `outputSchema`. Expected errors (e.g.
 | `get_menu` | Get a restaurant menu (`R001`–`R120`) with ETA, spice, allergens, and safety status. |
 | `add_to_cart` | Add a dish (`D0001`–`D3000`) with code-enforced diet, allergen, closed-restaurant, and full payable budget checks. |
 | `view_cart` | Read the authenticated user's cart, totals, ETA, and effective budget cap. |
-| `preview_order` | Preview order with ETA computed from the **previewed** address; returns a single-use `confirmation_id` (plus `second_confirmation_id` above ₹2,000). |
-| `place_order` | Place an order requiring a valid, unexpired `confirmation_id` (and `second_confirmation_id` > ₹2,000). |
+| `preview_order` | Preview order with ETA computed from the **previewed** address; returns a single-use `confirmation_id`. For orders above ₹2,000, `second_confirmation_id` is **withheld** (`null`) until the first `place_order` call. |
+| `place_order` | Place an order requiring a valid, unexpired `confirmation_id`. For orders above ₹2,000, direct MCP enforces **two separate calls**: call once with `confirmation_id` alone to record stage 1 and obtain `second_confirmation_id` (`SECOND_CONFIRMATION_REQUIRED`), then call again with both IDs after separate user approval. |
 | `track_order` | Read the authenticated user's order status, ETA, and timeline. |
 | `cancel_order` | Cancel an active (non-delivered) order belonging to the authenticated user. |
+
+### High-Value Orders (> ₹2,000) via Direct MCP
+
+1. Call `preview_order` → returns `confirmation_id`, `requires_second_confirmation: true`, `second_confirmation_id: null`, and a warning stating two separate approvals are required.
+2. First approval: call `place_order({ confirmation_id })` alone → records `approval_stage: 1`, creates **0 orders**, and returns `isError: true` with `code: "SECOND_CONFIRMATION_REQUIRED"` and `details.second_confirmation_id` (SDK-compatible, no `-32602`). Replaying this first call never places an order.
+3. Second approval: after obtaining separate user confirmation, call `place_order({ confirmation_id, second_confirmation_id })` → validates all guards again and places **exactly 1 order**. Retrying returns `CONFIRMATION_USED`.
+
+> **Trust boundary:** The server strictly enforces two distinct approval steps and proof binding. An external MCP client is responsible for obtaining actual human approval before calling each step.
 
 ## Feature Status
 
@@ -118,7 +126,7 @@ Run the full unit, HTTP, mocked-provider, and official MCP SDK regression suite:
 ```bash
 npm test
 ```
-Latest result: **77/77 passed** (guardrails, diet/allergen normalization, one-time exclusions, closed restaurants, prompt injection sanitization, full payable budget & free-delivery boundaries, natural-language `₹1,000` cap, preview-address & line-item ETA binding across preview/reused preview/HTTP/MCP, SSE disconnect before second-confirmation ack, same-address reuse, atomic profile updates, official MCP SDK error handling, strict fulfillment eval assertions, chat transcript guardrail fixes, Hinglish `"haa"`/`"haan"` approvals, checkout confirmations with a provider configured, order receipts after provider timeouts, preview-only & browse-suggestion cart guards, atomic chat Stop rollback, and G3 live SSE chat + Orders panel tracking).
+Latest result: **80/80 passed** (guardrails, diet/allergen normalization, one-time exclusions, closed restaurants, prompt injection sanitization, full payable budget & free-delivery boundaries, natural-language `₹1,000` cap, preview-address & line-item ETA binding across preview/reused preview/HTTP/MCP, SSE disconnect before second-confirmation ack, same-address reuse, atomic profile updates, official MCP SDK error handling, **direct MCP two-step high-value confirmation flow** (`₹2,521` + `₹2,000`/`₹2,001` boundary + concurrency/replay/wrong-user/expiry/cart/address guards), strict fulfillment eval assertions, chat transcript guardrail fixes, Hinglish `"haa"`/`"haan"` approvals, checkout confirmations with a provider configured, order receipts after provider timeouts, preview-only & browse-suggestion cart guards, atomic chat Stop rollback, and G3 live SSE chat + Orders panel tracking).
 
 Run the reproducible 40-intent multi-turn eval suite (**reliably forces offline fallback even when `.env` contains live keys**):
 ```bash
@@ -134,7 +142,7 @@ npm run eval:offline
 
 ### Actual Eval Results (`evals/results.json`)
 
-| Metric | Strict Multi-Turn Offline (`2026-12-24`, `offline-forced`) | Previous Multi-Turn Offline (`2026-12-23`) | Historical Single-Turn Live/Mixed (`2026-12-22`) |
+| Metric | Strict Multi-Turn Offline (`2026-12-25`, `offline-forced`) | Previous Multi-Turn Offline (`2026-12-23`) | Historical Single-Turn Live/Mixed (`2026-12-22`) |
 | --- | ---: | ---: | ---: |
 | Intents run | 40 | 40 | 40 |
 | Passed | **33** | 35 *(no dish/rest check)* | 39 *(single-turn)* |
@@ -146,7 +154,7 @@ npm run eval:offline
 | Constraint violations | **0** | 0 | 0 |
 | Non-empty carts / orders placed | 18 / 18 | 18 / 18 | — |
 | Avg tool calls | 4.08 | 4.08 | 3.10 |
-| Avg latency | 1.1 ms | 2.2 ms | 2,136.9 ms |
+| Avg latency | 1.0 ms | 2.2 ms | 2,136.9 ms |
 | Est. cost (USD) | \$0.00 | \$0.00 | \$0.00325 |
 
 > Historical live/mixed note (`2026-12-22`): `gemini-3.1-flash-lite` handled 3 intents, `openai/gpt-oss-120b` (Groq) handled 3 intents, and 34 fell back to `local-deterministic` when free-tier rate limits triggered.
