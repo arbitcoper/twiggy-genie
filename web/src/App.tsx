@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Clock,
   LogOut,
+  Mic,
   Package,
   Send,
   Settings,
@@ -13,6 +14,9 @@ import {
   Square,
   Trash2,
   Utensils,
+  Volume2,
+  VolumeX,
+  X,
 } from "lucide-react";
 import { api, getToken, setToken, streamChat } from "./api";
 import {
@@ -24,6 +28,7 @@ import {
   registerTrackedOrder,
   type TrackedChatOrder,
 } from "./orderTracking";
+import { SpeechOutputController, VoiceInputController } from "./voice";
 import type { Cart, ChatMsg, Order, PendingConfirmation, ToolTraceEntry, UserProfile } from "./types";
 
 const QUICK_PROMPTS = [
@@ -230,6 +235,11 @@ export default function App() {
   const [sideTab, setSideTab] = useState<"cart" | "orders">("cart");
   const [profileOpen, setProfileOpen] = useState(false);
   const [secondConfirmedIds, setSecondConfirmedIds] = useState<Record<string, boolean>>({});
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [voiceInterim, setVoiceInterim] = useState("");
+  const [voiceError, setVoiceError] = useState("");
+  const [voiceReplyEnabled, setVoiceReplyEnabled] = useState(false);
+  const [speakingReply, setSpeakingReply] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const activeTurnRef = useRef<{
@@ -237,6 +247,43 @@ export default function App() {
     assistantId: string;
     controller: AbortController;
   } | null>(null);
+  const voiceInputRef = useRef<VoiceInputController | null>(null);
+  const speechOutputRef = useRef<SpeechOutputController | null>(null);
+
+  if (!speechOutputRef.current) {
+    speechOutputRef.current = new SpeechOutputController({
+      lang: "en-IN",
+      isMicActive: () => voiceInputRef.current?.isListening() ?? false,
+      onSpeakingChange: (speaking) => setSpeakingReply(speaking),
+    });
+  }
+
+  if (!voiceInputRef.current) {
+    voiceInputRef.current = new VoiceInputController({
+      lang: "en-IN",
+      onBeforeStart: () => {
+        speechOutputRef.current?.stop();
+      },
+      onListeningChange: (listening) => setVoiceListening(listening),
+      onInterim: (text) => setVoiceInterim(text),
+      onFinalTranscript: (mergedDraft) => {
+        setInput(mergedDraft);
+        requestAnimationFrame(() => inputRef.current?.focus());
+      },
+      onDraftRestore: (draft) => {
+        setInput(draft);
+        requestAnimationFrame(() => inputRef.current?.focus());
+      },
+      onError: (msg) => setVoiceError(msg),
+    });
+  }
+
+  useEffect(() => {
+    return () => {
+      voiceInputRef.current?.cancel();
+      speechOutputRef.current?.stop();
+    };
+  }, []);
 
   useEffect(() => {
     const token = getToken();
@@ -356,6 +403,13 @@ export default function App() {
   }
 
   function handleLogout() {
+    voiceInputRef.current?.cancel();
+    speechOutputRef.current?.reset();
+    setVoiceError("");
+    setVoiceInterim("");
+    setVoiceListening(false);
+    setSpeakingReply(false);
+    setVoiceReplyEnabled(false);
     if (activeTurnRef.current) {
       const { turnId, controller } = activeTurnRef.current;
       activeTurnRef.current = null;
@@ -370,6 +424,28 @@ export default function App() {
     setTrackedChatOrders([]);
     setSecondConfirmedIds({});
     setSending(false);
+  }
+
+  function handleToggleVoiceReply() {
+    const next = !voiceReplyEnabled;
+    setVoiceReplyEnabled(next);
+    speechOutputRef.current?.setEnabled(next);
+  }
+
+  function handleStartMic() {
+    setVoiceError("");
+    speechOutputRef.current?.stop();
+    voiceInputRef.current?.start(input);
+  }
+
+  function handleStopMic() {
+    voiceInputRef.current?.stop();
+    requestAnimationFrame(() => inputRef.current?.focus());
+  }
+
+  function handleCancelMic() {
+    voiceInputRef.current?.cancel();
+    requestAnimationFrame(() => inputRef.current?.focus());
   }
 
   function applyStoppedOutcome(
@@ -527,6 +603,8 @@ export default function App() {
           if (orderPlacedInTurn) {
             setSideTab("orders");
           }
+          // Speak final completed reply ONCE (never partial tokens, traces, or SSE tracking updates)
+          speechOutputRef.current?.speakTurn(payload.turnId ?? assistantId, payload.reply);
           setSending(false);
           inputRef.current?.focus();
         },
@@ -746,6 +824,27 @@ export default function App() {
             <span className="pill allergen">No {user.allergens.join(", ")}</span>
           )}
           <span className="pill">Budget ₹{user.budget}</span>
+          <button
+            type="button"
+            className={`btn-ghost ${voiceReplyEnabled ? "voice-toggle-on" : ""}`}
+            onClick={handleToggleVoiceReply}
+            aria-pressed={voiceReplyEnabled}
+            title="Read final replies aloud"
+          >
+            {voiceReplyEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
+            {voiceReplyEnabled ? "Read replies aloud: On" : "Read replies aloud"}
+          </button>
+          {speakingReply && (
+            <button
+              type="button"
+              className="btn-ghost voice-stop-speaking"
+              onClick={() => speechOutputRef.current?.stop()}
+              aria-label="Stop speaking"
+              title="Stop speaking"
+            >
+              <Square size={12} fill="currentColor" /> Stop speaking
+            </button>
+          )}
           <button className="btn-ghost" onClick={() => setProfileOpen(true)}>
             <Settings size={14} /> Profile
           </button>
@@ -829,13 +928,64 @@ export default function App() {
             ))}
           </div>
 
+          {(voiceListening || voiceInterim || voiceError) && (
+            <div className="voice-status-bar" role="status" aria-live="polite">
+              {voiceListening && (
+                <div className="voice-listening-row">
+                  <span className="voice-dot" aria-hidden="true" />
+                  <span>
+                    <strong>Listening…</strong>{" "}
+                    {voiceInterim ? `“${voiceInterim}”` : "Speak your order (review before sending)."}
+                  </span>
+                  <div className="voice-status-actions">
+                    <button
+                      type="button"
+                      className="btn-ghost voice-mini-btn"
+                      onClick={handleStopMic}
+                      aria-label="Stop listening"
+                    >
+                      Done
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost voice-mini-btn"
+                      onClick={handleCancelMic}
+                      aria-label="Cancel voice input"
+                    >
+                      <X size={12} /> Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+              {!voiceListening && voiceError && <div className="voice-error-text">{voiceError}</div>}
+            </div>
+          )}
+
           <form
             className="composer"
             onSubmit={(e) => {
               e.preventDefault();
+              if (voiceListening) handleStopMic();
               sendMessage(input);
             }}
           >
+            <button
+              type="button"
+              className={`btn-mic ${voiceListening ? "listening" : ""}`}
+              onClick={voiceListening ? handleStopMic : handleStartMic}
+              aria-label={voiceListening ? "Stop voice input" : "Start voice input"}
+              aria-pressed={voiceListening}
+              title={
+                voiceInputRef.current?.isSupported()
+                  ? voiceListening
+                    ? "Stop listening (transcript stays editable)"
+                    : "Start voice input (en-IN)"
+                  : "Voice input not supported in this browser"
+              }
+            >
+              <Mic size={16} />
+              <span>{voiceListening ? "Listening" : "Mic"}</span>
+            </button>
             <input
               ref={inputRef}
               value={input}
