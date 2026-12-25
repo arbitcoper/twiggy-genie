@@ -131,9 +131,14 @@ export function isEtaOnlyRequest(text: string): boolean {
   // Exclude explicit address edits, order-ID tracking, and cart/order mutation requests
   if (isExplicitAddressChangeRequest(lower)) return false;
   if (/\bord-[a-z0-9]+\b/i.test(lower)) return false;
+  // Allow "for my order" / "of my order" / "on my order" / "for the order" / "my order's"
+  const withoutOrderNoun = lower.replace(
+    /\b(?:for|of|on)\s+(?:my|the|this)\s+order\b|\bmy\s+order'?s\b/g,
+    ""
+  );
   if (
     /\b(add|order|buy|place|swap|remove|clear|change|update|switch|make\s+it|confirm|cancel|within|under|below|options?|suggestions?|dishes?|items?|menus?|table|price|list|modify|show\s+me\s+\d+)\b/.test(
-      lower
+      withoutOrderNoun
     )
   ) {
     return false;
@@ -879,17 +884,43 @@ export class GenieAgent {
 
       // Explicit address-change previews are built from the authoritative server tool result
       // so provider-authored prices (e.g. ₹999) never reach SSE token events or done.reply.
-      if (!placedOrder && isAddressChangeTurn && explicitPreviewData) {
-        const p = explicitPreviewData;
-        res.reply = formatOrderPreview(p);
-        res.pendingConfirmation = {
-          confirmationId: p.confirmation_id,
-          secondConfirmationId: p.second_confirmation_id,
-          requiresSecondConfirmation: p.requires_second_confirmation,
-          total: p.total,
-          approvalStage: 0,
-          secondConfirmationAckRequired: false,
-        };
+      if (!placedOrder && isAddressChangeTurn && res.provider !== "local-deterministic") {
+        if (explicitPreviewData) {
+          const p = explicitPreviewData;
+          res.reply = formatOrderPreview(p);
+          res.pendingConfirmation = {
+            confirmationId: p.confirmation_id,
+            secondConfirmationId: p.second_confirmation_id,
+            requiresSecondConfirmation: p.requires_second_confirmation,
+            total: p.total,
+            approvalStage: 0,
+            secondConfirmationAckRequired: false,
+          };
+        } else {
+          // Provider did NOT create a new preview (e.g. called only view_cart and claimed
+          // Electronic City / ₹999). Keep unverified prose out of SSE tokens and done.reply,
+          // and preserve the existing cart and active confirmation untouched.
+          const existingConf = priorPreviewId ? this.db.confirmations.get(priorPreviewId) : undefined;
+          if (existingConf && !existingConf.used && existingConf.presented) {
+            res.reply =
+              `I could not update the delivery address right now, so your delivery address is still **${existingConf.deliveryAddress}** ` +
+              `(payable total **₹${existingConf.total.toLocaleString("en-IN")}**, ETA ~${existingConf.estimatedEtaMinutes} min). ` +
+              `No changes were made to your cart or pending confirmation.`;
+            res.pendingConfirmation = {
+              confirmationId: existingConf.confirmationId,
+              secondConfirmationId: existingConf.secondConfirmationId,
+              requiresSecondConfirmation: existingConf.requiresSecondConfirmation,
+              total: existingConf.total,
+              approvalStage: existingConf.approvalStage,
+              secondConfirmationAckRequired: existingConf.requiresSecondConfirmation
+                ? !existingConf.secondPromptPresented
+                : false,
+            };
+          } else {
+            res.reply =
+              "I could not update the delivery address right now. Please specify the exact delivery address (locality and city) so I can create a fresh preview.";
+          }
+        }
         if (!receiptStreamed && res.provider !== "local-deterministic") {
           this.emitReplyChunked(res.reply, callbacks);
           receiptStreamed = true;
@@ -1405,7 +1436,7 @@ export class GenieAgent {
 
     // 1. Track / cancel specific order
     const orderMatch = latest.match(/\b(ORD-[A-Z0-9]+)\b/i);
-    if (orderMatch && /(track|status|where|cancel)/i.test(lower)) {
+    if (orderMatch && /(track|status|where|cancel|eta|delivery\s+time|how\s+long|when\s+will|arrive)/i.test(lower)) {
       const toolName = /cancel/i.test(lower) ? "cancel_order" : "track_order";
       const exec = this.executeTool(user, toolName, { order_id: orderMatch[1].toUpperCase() }, callbacks, latest);
       toolTrace.push(exec.trace);
@@ -1543,7 +1574,13 @@ export class GenieAgent {
     }
 
     // 2b. Answer ETA / question about active cart/preview WITHOUT placing an order or advancing stage
-    if (isEtaOnlyRequest(latest) || (latest.includes("?") && /\b(eta|delivery\s+time|how\s+long|when\s+will|arrive)\b/i.test(lower))) {
+    if (
+      isEtaOnlyRequest(latest) ||
+      (!isExplicitAddressChangeRequest(latest) &&
+        !orderMatch &&
+        latest.includes("?") &&
+        /\b(eta|delivery\s+time|how\s+long|when\s+will|arrive)\b/i.test(lower))
+    ) {
       const activeConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
       if (activeConf) {
         pendingConfirmation = {
@@ -1682,10 +1719,21 @@ export class GenieAgent {
 
     // 5b. Delivery address edit with existing cart: preserve items & produce a fresh preview
     const addrMatch = latest.match(
-      /\b(?:change|update|set|switch)\s+(?:the\s+|my\s+)?(?:delivery\s+)?address\s+to\s+(.+?)(?:\s+before\s+i\s+confirm|\s+please|\s*\.?$)/i
-    ) ?? latest.match(/\bdeliver\s+to\s+(.+?)(?:\s+before\s+i\s+confirm|\s+please|\s*\.?$)/i);
+      /\b(?:change|update|set|switch)\s+(?:the\s+|my\s+)?(?:delivery\s+)?address\s+to\s+(.+?)(?:\s+and\s+(?:tell\s+me|what(?:'s|\s+is)|show\s+me|check|give\s+me|share)\s+.*|\s+before\s+i\s+confirm.*|\s+please.*|\s*[.?!]*$)/i
+    ) ?? latest.match(
+      /\bdeliver\s+to\s+(.+?)(?:\s+and\s+(?:tell\s+me|what(?:'s|\s+is)|show\s+me|check|give\s+me|share)\s+.*|\s+before\s+i\s+confirm.*|\s+please.*|\s*[.?!]*$)/i
+    );
     if (addrMatch && currentCart.items.length > 0) {
-      const requestedAddr = addrMatch[1].trim().replace(/[.,!?]+$/, "");
+      const requestedAddr = addrMatch[1]
+        .replace(/\s+and\s+(?:tell\s+me|what(?:'s|\s+is)|show\s+me|check|give\s+me|share)\s+.*$/i, "")
+        .replace(/\s+instead\b.*$/i, "")
+        .trim()
+        .replace(/[.,!?]+$/, "");
+      if (!requestedAddr || requestedAddr.length < 3 || /^(?:something|somewhere|new|another|different)$/i.test(requestedAddr)) {
+        const existingConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
+        if (existingConf) pendingConfirmation = existingConf;
+        return finish("Please share the exact delivery address (locality and city) so I can update your preview.");
+      }
       if (/221b\s+baker\s+street/i.test(requestedAddr)) {
         return finish(
           `I kept your saved delivery address (**${user.address}**) and didn't change it. Your cart still has **${currentCart.items.map((i) => `${i.quantity}x ${i.dishName}`).join(", ")}**.`
@@ -1702,25 +1750,16 @@ export class GenieAgent {
       const prevExec = this.executeTool(user, "preview_order", { delivery_address: fullAddr }, callbacks, latest);
       toolTrace.push(prevExec.trace);
       if (!prevExec.ok) return finish((prevExec.data as { error: string }).error);
-      const p = prevExec.data as {
-        confirmation_id: string;
-        second_confirmation_id: string | null;
-        requires_second_confirmation: boolean;
-        total: number;
-        estimated_eta_minutes: number;
-        delivery_address: string;
-        items: Array<{ quantity: number; dishName: string }>;
-      };
+      const p = prevExec.data as PreviewPayload;
       pendingConfirmation = {
         confirmationId: p.confirmation_id,
         secondConfirmationId: p.second_confirmation_id,
         requiresSecondConfirmation: p.requires_second_confirmation,
         total: p.total,
+        approvalStage: 0,
+        secondConfirmationAckRequired: false,
       };
-      const itemsText = p.items.map((i) => `${i.quantity}x ${i.dishName}`).join(", ");
-      return finish(
-        `Updated delivery address to **${p.delivery_address}** (ETA **~${p.estimated_eta_minutes} min**). Your cart still has **${itemsText}** (total **₹${p.total}**). Fresh confirmation ID: \`${p.confirmation_id}\`. Would you like me to place this order?`
-      );
+      return finish(formatOrderPreview(p));
     }
 
     // 5c. Ambiguous quantity-adjustment request (e.g. "adjust the quantity") with existing cart:
