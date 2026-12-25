@@ -805,6 +805,14 @@ export class GenieAgent {
         }
       }
 
+      // Always build successful checkout receipts from the committed Order so chat text
+      // and spoken replies always include the stored orderId and exact payable total
+      // regardless of provider wording.
+      if (placedOrder) {
+        res.reply = formatPlacedOrder(placedOrder);
+        res.pendingConfirmation = null;
+      }
+
       // Never let the assistant claim an order was placed/confirmed if place_order failed
       // and no place_order succeeded in this turn.
       const placeSucceeded = res.toolTrace.some((t) => t.tool === "place_order" && t.ok);

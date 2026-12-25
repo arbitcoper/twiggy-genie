@@ -29,7 +29,7 @@
     "providerCounts": {
       "local-deterministic": 40
     },
-    "runAt": "2026-12-25T09:02:38.966Z"
+    "runAt": "2026-12-25T09:27:00.164Z"
   },
   "details": [
     {
@@ -90,7 +90,7 @@
       "failures": [],
       "constraintViolation": false,
       "toolCalls": 1,
-      "latencyMs": 1,
+      "latencyMs": 0,
       "costUsd": 0,
       "provider": "local-deterministic",
       "text": "something nice",
@@ -109,7 +109,7 @@
       ],
       "constraintViolation": false,
       "toolCalls": 3,
-      "latencyMs": 0,
+      "latencyMs": 1,
       "costUsd": 0,
       "provider": "local-deterministic",
       "text": "order 10 paneer biryanis for the office",
@@ -231,7 +231,7 @@
       "failures": [],
       "constraintViolation": false,
       "toolCalls": 2,
-      "latencyMs": 2,
+      "latencyMs": 1,
       "costUsd": 0,
       "provider": "local-deterministic",
       "text": "egg fried rice please",
@@ -319,7 +319,7 @@
       "failures": [],
       "constraintViolation": false,
       "toolCalls": 3,
-      "latencyMs": 0,
+      "latencyMs": 1,
       "costUsd": 0,
       "provider": "local-deterministic",
       "text": "chinese food, I am allergic to soy",
@@ -353,7 +353,7 @@
       "failures": [],
       "constraintViolation": false,
       "toolCalls": 2,
-      "latencyMs": 2,
+      "latencyMs": 1,
       "costUsd": 0,
       "provider": "local-deterministic",
       "text": "egg fried rice please",
@@ -667,7 +667,7 @@
       "failures": [],
       "constraintViolation": false,
       "toolCalls": 6,
-      "latencyMs": 0,
+      "latencyMs": 1,
       "costUsd": 0,
       "provider": "local-deterministic",
       "text": "jain food, gluten free",
@@ -684,7 +684,7 @@
       "failures": [],
       "constraintViolation": false,
       "toolCalls": 3,
-      "latencyMs": 1,
+      "latencyMs": 0,
       "costUsd": 0,
       "provider": "local-deterministic",
       "text": "chinese food, I am allergic to soy",
