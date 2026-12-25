@@ -92,6 +92,55 @@ function formatSecondConfirmPrompt(total: number): string {
   return `⚠️ **Second confirmation required:** This high-value order is **₹${total.toLocaleString("en-IN")}** (above ₹${CONFIG.highValueThreshold.toLocaleString("en-IN")}). Please confirm a second time to place the order.`;
 }
 
+interface PreviewPayload {
+  confirmation_id: string;
+  second_confirmation_id: string | null;
+  requires_second_confirmation: boolean;
+  total: number;
+  estimated_eta_minutes: number | null;
+  subtotal?: number;
+  tax?: number;
+  delivery_fee?: number;
+  delivery_address: string;
+  items: Array<{ quantity: number; dishName: string; lineTotal: number }>;
+}
+
+function formatOrderPreview(p: PreviewPayload): string {
+  const lines = p.items.map((i) => `- ${i.quantity}x ${i.dishName} (₹${i.lineTotal})`).join("\n");
+  const secondNote = p.requires_second_confirmation
+    ? `\n\n⚠️ This order is above ₹${CONFIG.highValueThreshold.toLocaleString("en-IN")}, so two separate confirmations will be required before placing it.`
+    : "";
+  const priceLine =
+    p.subtotal !== undefined && p.tax !== undefined && p.delivery_fee !== undefined
+      ? `- Base/subtotal: **₹${p.subtotal}** · Tax (5%): ₹${p.tax} · Delivery: ${p.delivery_fee === 0 ? "FREE" : `₹${p.delivery_fee}`}\n- Payable total: **₹${p.total.toLocaleString("en-IN")}**`
+      : `- Payable total: **₹${p.total.toLocaleString("en-IN")}** (incl. tax & delivery)`;
+  return `Here's your order preview:\n${lines}\n\n${priceLine}\n- Delivering to: **${p.delivery_address}** (ETA ~${p.estimated_eta_minutes} min)\n- Confirmation ID: \`${p.confirmation_id}\`${secondNote}\n\nI haven't placed the order yet. Would you like to confirm?`;
+}
+
+export function isExplicitAddressChangeRequest(text: string): boolean {
+  const lower = text.trim().toLowerCase();
+  if (!lower) return false;
+  return /\b(?:deliver|send|ship)\s+to\b|\b(?:change|update|switch|set)\s+(?:my\s+|the\s+)?(?:delivery\s+)?address\b|\b(?:new|different)\s+(?:delivery\s+)?address\b/.test(
+    lower
+  );
+}
+
+export function isEtaOnlyRequest(text: string): boolean {
+  const lower = text.trim().toLowerCase();
+  if (!lower) return false;
+  // Exclude explicit address edits, order-ID tracking, and cart/order mutation requests
+  if (isExplicitAddressChangeRequest(lower)) return false;
+  if (/\bord-[a-z0-9]+\b/i.test(lower)) return false;
+  if (
+    /\b(add|order|buy|place|swap|remove|clear|change|update|switch|make\s+it|confirm|cancel|within|under|below|options?|suggestions?|dishes?|items?|menus?|table|price|list|modify|show\s+me\s+\d+)\b/.test(
+      lower
+    )
+  ) {
+    return false;
+  }
+  return /\b(eta|delivery\s+time|how\s+long|when\s+will|how\s+soon|arrive)\b/.test(lower);
+}
+
 export function extractMaxEtaMinutes(text: string): number | null {
   const lower = text.toLowerCase();
   const match = lower.match(
@@ -174,6 +223,7 @@ export interface AgentCallbacks {
 
 interface ToolCallbacks extends AgentCallbacks {
   onOrderPlaced?: (order: Order) => void;
+  onPreviewCreated?: (preview: PreviewPayload) => void;
 }
 
 interface ToolDef {
@@ -499,7 +549,9 @@ export class GenieAgent {
               break;
             }
           }
-          data = this.commerce.previewOrder(user, rawAddr || undefined);
+          const preview = this.commerce.previewOrder(user, rawAddr || undefined);
+          data = preview;
+          callbacks?.onPreviewCreated?.(preview as PreviewPayload);
           break;
         }
         case "place_order": {
@@ -825,6 +877,25 @@ export class GenieAgent {
         }
       }
 
+      // Explicit address-change previews are built from the authoritative server tool result
+      // so provider-authored prices (e.g. ₹999) never reach SSE token events or done.reply.
+      if (!placedOrder && isAddressChangeTurn && explicitPreviewData) {
+        const p = explicitPreviewData;
+        res.reply = formatOrderPreview(p);
+        res.pendingConfirmation = {
+          confirmationId: p.confirmation_id,
+          secondConfirmationId: p.second_confirmation_id,
+          requiresSecondConfirmation: p.requires_second_confirmation,
+          total: p.total,
+          approvalStage: 0,
+          secondConfirmationAckRequired: false,
+        };
+        if (!receiptStreamed && res.provider !== "local-deterministic") {
+          this.emitReplyChunked(res.reply, callbacks);
+          receiptStreamed = true;
+        }
+      }
+
       // Always build successful checkout receipts from the committed Order so chat text,
       // SSE token streams, and spoken replies always include the stored orderId and exact
       // payable total regardless of provider wording.
@@ -853,12 +924,66 @@ export class GenieAgent {
       this.commerce.setSessionBudgetCap(user.id, statedCap);
     }
 
+    // Shared read-only ETA-only handler for BOTH live providers and deterministic fallback.
+    // Preserves cart, active confirmation ID, stage, expiry, and acknowledgement state.
+    if (isEtaOnlyRequest(latestText)) {
+      const startEta = Date.now();
+      const activeConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
+      if (activeConf) {
+        const reply = `Estimated delivery time for your active preview (total **₹${activeConf.total.toLocaleString("en-IN")}**, delivering to **${activeConf.deliveryAddress}**) is **~${activeConf.estimatedEtaMinutes} minutes**. I haven't placed the order yet.`;
+        this.emitReplyChunked(reply, callbacks);
+        return {
+          reply,
+          toolTrace: [],
+          provider: "local-action",
+          model: "eta-readonly-v1",
+          estimatedCostUsd: 0,
+          latencyMs: Date.now() - startMs,
+          pendingConfirmation: {
+            confirmationId: activeConf.confirmationId,
+            secondConfirmationId: activeConf.secondConfirmationId,
+            requiresSecondConfirmation: activeConf.requiresSecondConfirmation,
+            total: activeConf.total,
+            approvalStage: activeConf.approvalStage,
+            secondConfirmationAckRequired: activeConf.requiresSecondConfirmation
+              ? !activeConf.secondPromptPresented
+              : false,
+          },
+        };
+      }
+      const cartExec = this.executeTool(user, "view_cart", {}, callbacks, latestText);
+      const cart = (
+        cartExec.data as { cart: { items: unknown[]; estimatedEtaMinutes: number | null; total: number } }
+      ).cart;
+      const reply =
+        cart.items.length > 0 && cart.estimatedEtaMinutes
+          ? `Estimated delivery time for your current cart (total **₹${cart.total.toLocaleString("en-IN")}**) is **~${cart.estimatedEtaMinutes} minutes**. I haven't placed the order yet—say **yes, confirm** when you're ready.`
+          : "Your cart is empty right now. Once you add a dish, I'll show the exact delivery ETA.";
+      this.emitReplyChunked(reply, callbacks);
+      return {
+        reply,
+        toolTrace: [
+          {
+            ...cartExec.trace,
+            durationMs: Date.now() - startEta,
+          },
+        ],
+        provider: "local-action",
+        model: "eta-readonly-v1",
+        estimatedCostUsd: 0,
+        latencyMs: Date.now() - startMs,
+        pendingConfirmation: null,
+      };
+    }
+
     // Track executed tool traces and whether a mutating tool succeeded so retries never double-mutate
     let capturedTrace: ToolTraceEntry[] = [];
     let alreadyMutated = false;
     let placedOrder: Order | undefined;
+    let explicitPreviewData: PreviewPayload | undefined;
     let placeFailedInTurn = false;
     let receiptStreamed = false;
+    const isAddressChangeTurn = isExplicitAddressChangeRequest(latestText);
     const priorConfRecord = priorPreviewId ? this.db.confirmations.get(priorPreviewId) : undefined;
     const isHighValueApprovalTurn = Boolean(
       priorConfRecord &&
@@ -868,15 +993,18 @@ export class GenieAgent {
     );
     const wrappedCallbacks: ToolCallbacks = {
       onToken: (chunk) => {
-        // Suppress raw provider prose after place_order succeeds/fails OR on high-value
-        // approval turns so wrong totals (e.g. ₹999) or fake "order placed" claims never
-        // leak into SSE token events, including preview_order-only turns.
-        if (placedOrder || placeFailedInTurn || isHighValueApprovalTurn) return;
+        // Suppress raw provider prose after place_order succeeds/fails, on high-value
+        // approval turns, or on explicit address-change previews so wrong totals (e.g. ₹999)
+        // never leak into SSE token events.
+        if (placedOrder || placeFailedInTurn || isHighValueApprovalTurn || isAddressChangeTurn) return;
         callbacks?.onToken?.(chunk);
       },
       signal: callbacks?.signal,
       onOrderPlaced: (order) => {
         placedOrder = order;
+      },
+      onPreviewCreated: (preview) => {
+        explicitPreviewData = preview;
       },
       onTool: (entry) => {
         capturedTrace.push(entry);
@@ -1415,7 +1543,7 @@ export class GenieAgent {
     }
 
     // 2b. Answer ETA / question about active cart/preview WITHOUT placing an order or advancing stage
-    if (latest.includes("?") && /\b(eta|delivery\s+time|how\s+long|when\s+will|arrive)\b/i.test(lower)) {
+    if (isEtaOnlyRequest(latest) || (latest.includes("?") && /\b(eta|delivery\s+time|how\s+long|when\s+will|arrive)\b/i.test(lower))) {
       const activeConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
       if (activeConf) {
         pendingConfirmation = {
