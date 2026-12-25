@@ -117,7 +117,7 @@ test("Fix 1b: changing actual delivery address on approval creates fresh preview
     const res = await agent.run(user, [
       { role: "user", content: "preview" },
       { role: "assistant", content: "Ready." },
-      { role: "user", content: "yes" },
+      { role: "user", content: "Actually deliver to Indiranagar, Bengaluru" },
     ]);
     assert.equal(commerce.listOrders(user).orders.length, 0);
     assert.ok(res.pendingConfirmation?.confirmationId);

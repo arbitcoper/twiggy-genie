@@ -590,3 +590,218 @@ test("SSE stream: high-value first approval suppresses provider ₹999 on previe
     await close();
   }
 });
+
+test("SSE stream: provider-only address change + ₹999 on haa leaves MG Road preview active; explicit user change creates fresh preview", async () => {
+  const { baseUrl, close } = await startServer();
+  const origGem = CONFIG.geminiApiKey;
+  const origOai = CONFIG.openaiApiKey;
+  const origFetch = globalThis.fetch;
+
+  try {
+    const headers = await createProfile(baseUrl, 5000);
+    await fetch(`${baseUrl}/api/cart/items`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ dish_id: "D0001", quantity: 7 }),
+    });
+    const mgPrev = (await (
+      await fetch(`${baseUrl}/api/orders/preview`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ delivery_address: "MG Road, Bengaluru" }),
+      })
+    ).json()) as { confirmation_id: string; total: number; estimated_eta_minutes: number };
+    assert.equal(mgPrev.total, 2521);
+
+    let step = 0;
+    (CONFIG as { geminiApiKey: string }).geminiApiKey = "mock-gem";
+    (CONFIG as { openaiApiKey: string }).openaiApiKey = "";
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = typeof url === "string" ? url : url.toString();
+      if (!u.includes("generativelanguage.googleapis.com")) return origFetch(url, init);
+      step++;
+      if (step % 2 === 1) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  role: "model",
+                  parts: [
+                    {
+                      functionCall: {
+                        name: "preview_order",
+                        args: { delivery_address: "Electronic City, Bengaluru" },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: [{ text: "Payable total: ₹999. Please confirm again." }],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof globalThis.fetch;
+
+    // 1. User says "haa" -> provider-supplied Electronic City & ₹999 MUST be ignored
+    const rHaa = await postChatSse(baseUrl, headers, [
+      { role: "assistant", content: `Preview ₹2,521 to MG Road, Bengaluru (${mgPrev.confirmation_id})` },
+      { role: "user", content: "haa" },
+    ]);
+    assert.equal(rHaa.streamedText.trim(), rHaa.done.reply.trim());
+    assert.equal(rHaa.streamedText.includes("999"), false);
+    assert.equal(rHaa.done.reply.includes("999"), false);
+    assert.match(rHaa.done.reply, /2,521/);
+    assert.equal(
+      (rHaa.done.pendingConfirmation as { confirmationId: string }).confirmationId,
+      mgPrev.confirmation_id
+    );
+    const ordersAfterHaa = ((await (await fetch(`${baseUrl}/api/orders`, { headers })).json()) as { orders: unknown[] }).orders;
+    assert.equal(ordersAfterHaa.length, 0);
+
+    // 2. Explicit user address change -> creates fresh Electronic City preview with recalculated ETA & reset stage
+    const rAddr = await postChatSse(baseUrl, headers, [
+      { role: "assistant", content: rHaa.done.reply },
+      { role: "user", content: "Deliver to Electronic City, Bengaluru instead" },
+    ]);
+    const newConf = rAddr.done.pendingConfirmation as { confirmationId: string; total: number; approvalStage?: number } | null;
+    assert.ok(newConf);
+    assert.notEqual(newConf!.confirmationId, mgPrev.confirmation_id);
+    assert.equal(newConf!.total, 2521);
+    assert.equal(newConf!.approvalStage ?? 0, 0);
+    const ordersAfterAddr = ((await (await fetch(`${baseUrl}/api/orders`, { headers })).json()) as { orders: unknown[] }).orders;
+    assert.equal(ordersAfterAddr.length, 0);
+  } finally {
+    (CONFIG as { geminiApiKey: string }).geminiApiKey = origGem;
+    (CONFIG as { openaiApiKey: string }).openaiApiKey = origOai;
+    globalThis.fetch = origFetch;
+    await close();
+  }
+});
+
+test("SSE stream (fallback): approval prompts match stream/done, ETA question preserves state, 2nd approval completes", async () => {
+  const { baseUrl, close } = await startServer();
+  const origGem = CONFIG.geminiApiKey;
+  const origOai = CONFIG.openaiApiKey;
+  (CONFIG as { geminiApiKey: string }).geminiApiKey = "";
+  (CONFIG as { openaiApiKey: string }).openaiApiKey = "";
+
+  try {
+    const headers = await createProfile(baseUrl, 5000);
+    await fetch(`${baseUrl}/api/cart/items`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ dish_id: "D0001", quantity: 7 }),
+    });
+    const prev = await postChatSse(baseUrl, headers, [{ role: "user", content: "Preview my current cart." }]);
+    const cid = (prev.done.pendingConfirmation as { confirmationId: string }).confirmationId;
+
+    const getOrders = async () =>
+      ((await (await fetch(`${baseUrl}/api/orders`, { headers })).json()) as {
+        orders: Array<{ orderId: string; total: number }>;
+      }).orders;
+
+    // 1. First approval -> stream matches done, ₹2,521 prompt, 0 orders
+    const t1 = await postChatSse(baseUrl, headers, [
+      { role: "assistant", content: prev.done.reply },
+      { role: "user", content: "haa" },
+    ]);
+    assert.equal(t1.streamedText.trim(), t1.done.reply.trim());
+    assert.match(t1.done.reply, /2,521/);
+    assert.match(t1.done.reply, /second confirmation required/i);
+    assert.equal((await getOrders()).length, 0);
+
+    // 2. ETA question while stage 1 pending -> BOTH stream and done preserve ETA & confirmation state
+    const tEta = await postChatSse(baseUrl, headers, [
+      { role: "assistant", content: t1.done.reply },
+      { role: "user", content: "What is the delivery ETA?" },
+    ]);
+    assert.equal(tEta.streamedText.trim(), tEta.done.reply.trim());
+    assert.match(tEta.streamedText, /minutes/i);
+    assert.match(tEta.done.reply, /minutes/i);
+    assert.match(tEta.done.reply, /MG Road/i);
+    assert.match(tEta.done.reply, /2,521/);
+    const etaConf = tEta.done.pendingConfirmation as {
+      confirmationId: string;
+      total: number;
+      approvalStage: number;
+      secondConfirmationAckRequired: boolean;
+    };
+    assert.equal(etaConf.confirmationId, cid);
+    assert.equal(etaConf.total, 2521);
+    assert.equal(etaConf.approvalStage, 1);
+    assert.equal(etaConf.secondConfirmationAckRequired, true);
+    assert.equal((await getOrders()).length, 0);
+
+    // 3. Unacknowledged 2nd attempt -> stream matches done, 0 orders
+    const tUnack = await postChatSse(baseUrl, headers, [
+      { role: "assistant", content: t1.done.reply },
+      { role: "user", content: "haan" },
+    ]);
+    assert.equal(tUnack.streamedText.trim(), tUnack.done.reply.trim());
+    assert.equal((await getOrders()).length, 0);
+
+    // Ack prompt
+    await fetch(`${baseUrl}/api/orders/confirmations/${cid}/ack`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ approval_stage: 1 }),
+    });
+
+    // 4. Replay of 1st approval -> stream matches done, 0 orders
+    const tReplay1 = await postChatSse(baseUrl, headers, [
+      { role: "assistant", content: prev.done.reply },
+      { role: "user", content: "haa" },
+    ]);
+    assert.equal(tReplay1.streamedText.trim(), tReplay1.done.reply.trim());
+    assert.equal((await getOrders()).length, 0);
+
+    // 5. Valid separate 2nd approval -> 1 order, matching stream & done receipt, spoken once
+    const t2 = await postChatSse(baseUrl, headers, [
+      { role: "assistant", content: prev.done.reply },
+      { role: "user", content: "haa" },
+      { role: "assistant", content: t1.done.reply },
+      { role: "user", content: "haan" },
+    ]);
+    const orders = await getOrders();
+    assert.equal(orders.length, 1);
+    assert.equal(orders[0].total, 2521);
+    assert.equal(t2.streamedText.trim(), t2.done.reply.trim());
+    assert.ok(t2.done.reply.includes(orders[0].orderId));
+    assert.ok(t2.done.reply.includes("₹2521"));
+
+    const { speech, spoken } = createMockSpeech();
+    assert.equal(speech.speakTurn("fb_hv_done", t2.done.reply), true);
+    assert.equal(speech.speakTurn("fb_hv_done", t2.done.reply), false);
+    assert.equal(spoken.length, 1);
+    assert.ok(spoken[0].text.includes(orders[0].orderId));
+    assert.match(spoken[0].text, /rupees 2521/i);
+
+    // Retry creates no duplicate
+    await postChatSse(baseUrl, headers, [
+      { role: "assistant", content: prev.done.reply },
+      { role: "user", content: "haa" },
+      { role: "assistant", content: t1.done.reply },
+      { role: "user", content: "haan" },
+    ]);
+    assert.equal((await getOrders()).length, 1);
+  } finally {
+    (CONFIG as { geminiApiKey: string }).geminiApiKey = origGem;
+    (CONFIG as { openaiApiKey: string }).openaiApiKey = origOai;
+    await close();
+  }
+});

@@ -88,6 +88,10 @@ function formatPlacedOrder(order: Order): string {
   );
 }
 
+function formatSecondConfirmPrompt(total: number): string {
+  return `⚠️ **Second confirmation required:** This high-value order is **₹${total.toLocaleString("en-IN")}** (above ₹${CONFIG.highValueThreshold.toLocaleString("en-IN")}). Please confirm a second time to place the order.`;
+}
+
 export function extractMaxEtaMinutes(text: string): number | null {
   const lower = text.toLowerCase();
   const match = lower.match(
@@ -482,23 +486,17 @@ export class GenieAgent {
           data = this.commerce.viewCart(user);
           break;
         case "preview_order": {
-          // On an explicit approval turn where a valid presented preview already exists,
-          // reuse it if the address is omitted OR matches the PREVIEWED address after
-          // normalization (casing/whitespace). If the address actually changes, create a
-          // fresh preview that requires a later approval.
+          // On an explicit approval turn (e.g. "yes", "haa", "haan"), the user did NOT ask to
+          // change the delivery address. Always reuse the active presented preview so a
+          // provider-supplied address change alone cannot swap MG Road for Electronic City.
+          // Explicit user address changes have isApprovalTurn=false and create a fresh preview.
           const isApprovalTurn = latestUserMessage !== undefined && isUnambiguousApproval(latestUserMessage);
           const rawAddr = args.delivery_address ? String(args.delivery_address).trim() : "";
           if (isApprovalTurn && priorPreviewId) {
             const existing = this.db.confirmations.get(priorPreviewId);
             if (existing && !existing.used && Date.now() <= existing.expiresAt && existing.presented) {
-              const sameAddress =
-                !rawAddr ||
-                normalizeAddressForCompare(rawAddr) ===
-                  normalizeAddressForCompare(existing.deliveryAddress);
-              if (sameAddress) {
-                data = this.formatPreviewFromConf(user, existing);
-                break;
-              }
+              data = this.formatPreviewFromConf(user, existing);
+              break;
             }
           }
           data = this.commerce.previewOrder(user, rawAddr || undefined);
@@ -786,20 +784,23 @@ export class GenieAgent {
       if (priorPreviewId) {
         const conf = this.db.confirmations.get(priorPreviewId);
         if (conf && !conf.used && conf.requiresSecondConfirmation) {
-          if (conf.approvalStage < 1 && isUnambiguousApproval(latestText)) {
+          const isApproval = isUnambiguousApproval(latestText);
+          if (conf.approvalStage < 1 && isApproval) {
             conf.approvalStage = 1;
             conf.firstApprovalTurnKey = turnKey;
             conf.secondPromptPresented = false;
           }
           if (conf.approvalStage >= 1) {
-            // Always build the second-confirmation prompt directly from the stored confirmation
-            // amount so provider prose (e.g. a hallucinated ₹999 total) never leaks into SSE
-            // token events or done.reply, including preview_order-only turns.
-            const prompt = `⚠️ **Second confirmation required:** This high-value order is **₹${conf.total.toLocaleString("en-IN")}** (above ₹${CONFIG.highValueThreshold.toLocaleString("en-IN")}). Please confirm a second time to place the order.`;
-            res.reply = prompt;
-            if (!receiptStreamed && res.provider !== "local-deterministic") {
-              this.emitReplyChunked(prompt, callbacks);
-              receiptStreamed = true;
+            // Only replace res.reply with the canonical second-confirmation prompt on an
+            // approval turn — preserve answers to non-approval questions (e.g. ETA questions)
+            // while keeping the pending confirmation state intact.
+            if (isApproval) {
+              const prompt = formatSecondConfirmPrompt(conf.total);
+              res.reply = prompt;
+              if (!receiptStreamed && res.provider !== "local-deterministic") {
+                this.emitReplyChunked(prompt, callbacks);
+                receiptStreamed = true;
+              }
             }
             res.pendingConfirmation = {
               confirmationId: conf.confirmationId,
@@ -1413,8 +1414,24 @@ export class GenieAgent {
       );
     }
 
-    // 2b. Answer ETA / question about active cart/preview WITHOUT placing an order
+    // 2b. Answer ETA / question about active cart/preview WITHOUT placing an order or advancing stage
     if (latest.includes("?") && /\b(eta|delivery\s+time|how\s+long|when\s+will|arrive)\b/i.test(lower)) {
+      const activeConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
+      if (activeConf) {
+        pendingConfirmation = {
+          confirmationId: activeConf.confirmationId,
+          secondConfirmationId: activeConf.secondConfirmationId,
+          requiresSecondConfirmation: activeConf.requiresSecondConfirmation,
+          total: activeConf.total,
+          approvalStage: activeConf.approvalStage,
+          secondConfirmationAckRequired: activeConf.requiresSecondConfirmation
+            ? !activeConf.secondPromptPresented
+            : false,
+        };
+        return finish(
+          `Estimated delivery time for your active preview (total **₹${activeConf.total.toLocaleString("en-IN")}**, delivering to **${activeConf.deliveryAddress}**) is **~${activeConf.estimatedEtaMinutes} minutes**. I haven't placed the order yet.`
+        );
+      }
       const exec = this.executeTool(user, "view_cart", {}, callbacks, latest);
       toolTrace.push(exec.trace);
       const cart = (exec.data as { cart: { items: unknown[]; estimatedEtaMinutes: number | null; total: number } }).cart;
@@ -1449,10 +1466,10 @@ export class GenieAgent {
             secondConfirmationId: latestConf.secondConfirmationId,
             requiresSecondConfirmation: true,
             total: latestConf.total,
+            approvalStage: 1,
+            secondConfirmationAckRequired: true,
           };
-          return finish(
-            `This order is **₹${latestConf.total}** (above ₹${CONFIG.highValueThreshold}). Please confirm a second time in a separate message to place it.`
-          );
+          return finish(formatSecondConfirmPrompt(latestConf.total));
         }
         if (
           (latestConf.firstApprovalTurnKey && turnKey === latestConf.firstApprovalTurnKey) ||
@@ -1463,10 +1480,10 @@ export class GenieAgent {
             secondConfirmationId: latestConf.secondConfirmationId,
             requiresSecondConfirmation: true,
             total: latestConf.total,
+            approvalStage: latestConf.approvalStage,
+            secondConfirmationAckRequired: !latestConf.secondPromptPresented,
           };
-          return finish(
-            `Waiting for your separate second confirmation for **₹${latestConf.total}** before placing the order.`
-          );
+          return finish(formatSecondConfirmPrompt(latestConf.total));
         }
       }
       const placeExec = this.executeTool(
