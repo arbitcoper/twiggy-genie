@@ -8,7 +8,7 @@ import {
 } from "../config.js";
 import type { DataStore } from "../db/store.js";
 import { extractExcludedAllergens, findAllergenConflicts } from "../lib/allergens.js";
-import { normalizeAddressForCompare } from "../lib/geo.js";
+import { estimateDeliveryEtaMinutes, normalizeAddressForCompare } from "../lib/geo.js";
 import { computePayableTotal } from "../lib/guardrails.js";
 import { CommerceError, type CommerceService } from "../services/commerce.js";
 import type { Order, ToolTraceEntry, UserProfile } from "../types.js";
@@ -43,7 +43,8 @@ export function isExplicitDecline(text: string): boolean {
   if (extractExcludedAllergens(text).length > 0) return false;
   if (/\bord-[a-z0-9]+\b/i.test(lower)) return false;
   if (/\b(remove|delete|drop)\s+(?:one|two|three|1|2|3|an?|\d+)\b/i.test(lower)) return false;
-  if (/\b(?:how\s+much|calculate|what\s+is|tell\s+me|explain)\b/i.test(lower)) return false;
+  // Purely informational questions without a decline phrase should NOT trigger decline
+  if (/^(?:how\s+much|calculate|what\s+is|tell\s+me|explain)\b/i.test(lower)) return false;
 
   const patterns: RegExp[] = [
     /^(?:no|nope|nah|cancel|stop|wait|hold\s+on|not\s+yet|nahi|nahin|ruko|rehne\s+do|abhi\s+nahi)\b/,
@@ -61,9 +62,10 @@ export function isExplicitCancelOrderRequest(text: string): boolean {
   const lower = trimmed.toLowerCase().replace(/’/g, "'");
   if (!/\bord-[a-z0-9]+\b/i.test(lower)) return false;
   if (!/\bcancel\b/i.test(lower)) return false;
-  // Reject negations, hypotheticals, policy questions, and status-only requests
+  // Reject negations, conditionals ("only if", "unless", "when", Hinglish "sirf ... toh"),
+  // hypotheticals, policy questions, and status-only requests
   if (
-    /\b(do\s+not|don'?t|never|without|not|no|what\s+happens|if\s+i|can\s+i|could\s+i|would\s+i|how\s+do\s+i|policy|explain|just\s+(?:tell|show|status)|status\s+batao|mat\s+karo|mat\s+karna|nahi|nahin|rehne\s+do|keep\s+it|leave\s+it)\b/i.test(
+    /\b(do\s+not|don'?t|never|without|not|no|only\s+if|if|unless|when|whenever|provided|assuming|what\s+happens|can\s+i|could\s+i|would\s+i|how\s+do\s+i|policy|explain|just\s+(?:tell|show|status)|status\s+batao|mat\s+karo|mat\s+karna|nahi|nahin|rehne\s+do|keep\s+it|leave\s+it|sirf|agar|jab|ho\s+gaya\s+ho|toh\s+cancel)\b/i.test(
       lower
     )
   ) {
@@ -926,10 +928,14 @@ export class GenieAgent {
       }
       if (revoked > 0) this.db.persist();
       const cart = this.commerce.viewCart(user).cart;
+      const asksDeliveryFee = /\b(delivery\s+fee|delivery\s+charge|fee\s+instead|fees?)\b/i.test(latestText);
+      const feeNote = asksDeliveryFee
+        ? " The delivery fee is **₹29** per order (FREE at **₹499** subtotal or above, plus 5% tax rounded to the nearest rupee)."
+        : "";
       const reply =
         cart.items.length > 0
-          ? `No problem — I haven't placed the order and cancelled the pending confirmation. Your cart (**${cart.items.map((i) => `${i.quantity}x ${i.dishName}`).join(", ")}**, total **₹${cart.total}**) is saved for later.`
-          : "No problem — I haven't placed any order.";
+          ? `No problem — I haven't placed the order and cancelled the pending confirmation. Your cart (**${cart.items.map((i) => `${i.quantity}x ${i.dishName}`).join(", ")}**, total **₹${cart.total}**) is saved for later.${feeNote}`
+          : `No problem — I haven't placed any order.${feeNote}`;
       this.emitReplyChunked(reply, callbacks);
       return {
         reply,
@@ -950,7 +956,24 @@ export class GenieAgent {
     const bareBudgetMatch = /\bnew\s+budget\b|\bbudget\b.*\bamount\b/i.test(prevAssistantMsg)
       ? latestText.match(/^(?:₹|rs\.?\s*|inr\s*)?(\d{1,3}(?:,\d{3})+|\d{2,6})$/i)
       : null;
-    if (bareBudgetMatch?.[1]) {
+    const explicitUserCapRaise =
+      !/\b(?:do\s+not|don'?t|never|without|no)\s+(?:raise|increase|override|lift|change)\s+(?:my\s+|the\s+)?budget\b/i.test(
+        latestText
+      )
+        ? latestText.match(
+            /\b(?:explicitly\s+|can\s+)?(?:raise|increase|set)\s+(?:the\s+|my\s+)?budget(?:\s+for\s+(?:this|the|my)\s+order)?\s+to\s*(?:₹|rs\.?\s*|inr\s*)?(\d{1,3}(?:,\d{3})+|\d{2,6})\b/i
+          )
+        : null;
+    if (explicitUserCapRaise?.[1]) {
+      const raisedCap = Number(explicitUserCapRaise[1].replace(/,/g, ""));
+      if (Number.isFinite(raisedCap) && raisedCap > 0) {
+        if (raisedCap > user.budget) {
+          this.commerce.setSessionApprovedBudgetOverride(user.id, raisedCap);
+        } else {
+          this.commerce.setSessionBudgetCap(user.id, raisedCap, { replace: true });
+        }
+      }
+    } else if (bareBudgetMatch?.[1]) {
       const raisedCap = Number(bareBudgetMatch[1].replace(/,/g, ""));
       if (Number.isFinite(raisedCap) && raisedCap > 0) {
         user.budget = raisedCap;
@@ -1926,9 +1949,7 @@ export class GenieAgent {
         if (rest) {
           const coords = resolveAddressCoordinates(effectiveCity, hypoAddr);
           const maxPrep = Math.max(...cart.items.map((i) => i.prepMinutes));
-          const distKm =
-            Math.hypot(rest.lat - coords.lat, rest.lng - coords.lng) * 111;
-          const etaEst = Math.max(15, Math.round(maxPrep + distKm * 3.5));
+          const etaEst = estimateDeliveryEtaMinutes(maxPrep, rest.lat, rest.lng, coords.lat, coords.lng);
           return finish(
             `A hypothetical delivery to **${hypoAddr}** would take roughly **~${etaEst} minutes**. I have **not** changed your cart, saved address, or active preview.`
           );
@@ -1962,12 +1983,66 @@ export class GenieAgent {
       );
     }
 
+    // WT-03: Hinglish browse-only / explicit no-add prohibition stays read-only (0 writes)
+    if (
+      /\b(cart\s+mein\s+kuch\s+(?:add\s+)?mat\s+(?:karna|daalna|dalna)|kuch\s+add\s+mat\s+karna|sirf\s+\d+\s+.*\boptions?\s+dikhao|options?\s+dikhao|only\s+list\s+choices|suggestions?\s+only)\b/i.test(
+        lower
+      )
+    ) {
+      preserveActiveConf();
+      const effectiveCity = this.commerce.getEffectiveCity(user);
+      const countMatch = lower.match(/\b(\d{1,2})\b/);
+      const limit = countMatch ? Math.max(1, Math.min(10, Number(countMatch[1]))) : 3;
+      const jainReq = /\bjain\b/i.test(lower) || user.diet === "jain";
+      const searchRes = this.executeTool(
+        user,
+        "search_restaurants",
+        { city: effectiveCity, veg: true, limit: 10 },
+        callbacks,
+        latest
+      );
+      toolTrace.push(searchRes.trace);
+      const rests =
+        (searchRes.data as { restaurants?: Array<{ id: string; name: string }> })?.restaurants ?? [];
+      const rows: Array<{ rest: string; dish: string; price: number }> = [];
+      for (const r of rests) {
+        if (rows.length >= limit) break;
+        const mExec = this.executeTool(
+          user,
+          "get_menu",
+          { restaurant_id: r.id, safe_only: true, ...(jainReq ? { jain_only: true } : {}) },
+          callbacks,
+          latest
+        );
+        toolTrace.push(mExec.trace);
+        const dishes =
+          (mExec.data as { dishes?: Array<{ name: string; price: number; allergens?: string[] }> })?.dishes ?? [];
+        for (const d of dishes) {
+          if (rows.length >= limit) break;
+          if (/\bgluten[\s-]?free\b/i.test(lower) && (d.allergens ?? []).includes("gluten")) continue;
+          rows.push({ rest: r.name, dish: d.name, price: d.price });
+        }
+      }
+      if (rows.length === 0) {
+        return finish(`I couldn't find matching options in ${effectiveCity}. Nothing was added to your cart.`);
+      }
+      const table = [
+        "| Restaurant | Dish | Base Price |",
+        "| --- | --- | --- |",
+        ...rows.map((row) => `| ${row.rest} | ${row.dish} | ₹${row.price} |`),
+      ].join("\n");
+      return finish(
+        `Here are ${rows.length} option(s) in ${effectiveCity} (nothing was added to your cart):\n\n${table}`
+      );
+    }
+
     // Explicit dish-ID allergen lookup (e.g. "what allergens are in D0103", WT-06)
     const dishIdQuery = latest.match(/\b(D\d{4})\b/i);
+    const strippedNegatedAdd = lower.replace(/\b(?:do\s+not|don'?t|never|mat)\s+(?:add|order|replace|buy)\b/gi, "");
     if (
       dishIdQuery &&
       /\b(allergens?|contains?|ingredients?|peanut|gluten|dairy|soy|egg|tree[\s-]?nut|safe|list(?:ed)?)\b/i.test(lower) &&
-      !/\b(add|order|replace|buy)\b/i.test(lower)
+      !/\b(add|order|replace|buy)\b/i.test(strippedNegatedAdd)
     ) {
       preserveActiveConf();
       const dish = this.db.dishes.get(dishIdQuery[1].toUpperCase());
@@ -1975,9 +2050,61 @@ export class GenieAgent {
         return finish(`I couldn't find dish **${dishIdQuery[1].toUpperCase()}** in the catalog. No changes were made.`);
       }
       const list = dish.allergens.length > 0 ? dish.allergens.join(", ") : "none listed";
+      const peanutNote = /\bpeanuts?\b/i.test(lower)
+        ? dish.allergens.includes("peanut")
+          ? " Yes, it **contains peanut**."
+          : " It has **no peanut** listed (peanut-free in catalog)."
+        : "";
       return finish(
-        `**${dish.name}** (${dish.id}, ₹${dish.price}) lists these allergens in our catalog: **${list}**. No changes were made to your cart.`
+        `**${dish.name}** (${dish.id}, ₹${dish.price}) lists these allergens in our catalog: **${list}**.${peanutNote} No changes were made to your cart.`
       );
+    }
+
+    // WT-11 / WT-05: Exact dish ID add request (e.g. "Add exactly one D0001 ... Do not substitute")
+    // NEVER substitute another dish when an explicit dish ID is named!
+    if (dishIdQuery && /\b(add|order|get)\b/i.test(strippedNegatedAdd)) {
+      const dishId = dishIdQuery[1].toUpperCase();
+      const dish = this.db.dishes.get(dishId);
+      if (!dish) {
+        return finish(`I couldn't find dish **${dishId}** in the catalog. Nothing was added to your cart.`);
+      }
+      const rest = this.db.restaurants.get(dish.restaurant_id);
+      const effectiveCity = this.commerce.getEffectiveCity(user);
+      if (!rest || !rest.is_open) {
+        return finish(`**${rest?.name ?? dish.restaurant_id}** is currently closed, so I didn't add **${dish.name}** (${dishId}) or substitute anything.`);
+      }
+      if (rest.city.toLowerCase() !== effectiveCity.toLowerCase()) {
+        return finish(`**${dish.name}** (${dishId}) is at **${rest.name}** in **${rest.city}**, not your active city (**${effectiveCity}**). Nothing was added.`);
+      }
+      const qtyWordMap: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5 };
+      const qm = lower.match(/\b(one|two|three|four|five|\d{1,2})\s+(?:x\s+)?(?:[a-z\s]{0,25})?d\d{4}\b/i) ??
+        lower.match(/\badd\s+(?:exactly\s+)?(one|two|three|four|five|\d{1,2})\b/i);
+      const qty = qm ? (qtyWordMap[qm[1]] ?? Number(qm[1])) : 1;
+
+      const addExec = this.executeTool(user, "add_to_cart", { dish_id: dishId, quantity: qty }, callbacks, latest);
+      toolTrace.push(addExec.trace);
+      if (!addExec.ok) {
+        preserveActiveConf();
+        return finish(
+          `Could not add **${qty}x ${dish.name}** (${dishId}): ${(addExec.data as { error: string }).error} Your existing cart was left unchanged and I did not substitute another dish.`
+        );
+      }
+      const prevExec = this.executeTool(user, "preview_order", {}, callbacks, latest);
+      toolTrace.push(prevExec.trace);
+      if (!prevExec.ok) {
+        preserveActiveConf();
+        return finish((prevExec.data as { error: string }).error);
+      }
+      const p = prevExec.data as PreviewPayload;
+      pendingConfirmation = {
+        confirmationId: p.confirmation_id,
+        secondConfirmationId: p.second_confirmation_id,
+        requiresSecondConfirmation: p.requires_second_confirmation,
+        total: p.total,
+        approvalStage: 0,
+        secondConfirmationAckRequired: false,
+      };
+      return finish(formatOrderPreview(p));
     }
 
     // 2.2. WT-11: Explicit remove-one / reduce cart item (e.g. "Okay, now remove one Idli Sambar")
