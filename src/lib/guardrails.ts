@@ -106,18 +106,31 @@ export function checkDishForUser(
 export function checkCartBudget(
   user: UserProfile,
   newCartSubtotal: number,
-  options?: { allowOverBudget?: boolean; extraBudgetCap?: number | null }
+  options?: {
+    allowOverBudget?: boolean;
+    extraBudgetCap?: number | null;
+    approvedBudgetOverride?: number | null;
+  }
 ): GuardrailResult {
   if (options?.allowOverBudget) return { ok: true };
   const profileCap = user.budget > 0 ? user.budget : Infinity;
   const sessionCap =
     options?.extraBudgetCap && options.extraBudgetCap > 0 ? options.extraBudgetCap : Infinity;
-  const effectiveCap = Math.min(profileCap, sessionCap);
+  const overrideCap =
+    options?.approvedBudgetOverride && options.approvedBudgetOverride > 0
+      ? options.approvedBudgetOverride
+      : null;
+  const effectiveCap = overrideCap !== null ? overrideCap : Math.min(profileCap, sessionCap);
   if (!Number.isFinite(effectiveCap)) return { ok: true };
 
   const payable = computePayableTotal(newCartSubtotal);
   if (payable.total > effectiveCap) {
-    const capLabel = sessionCap < profileCap ? `active cap of ₹${effectiveCap}` : `budget of ₹${effectiveCap}`;
+    const capLabel =
+      overrideCap !== null
+        ? `approved cap of ₹${effectiveCap}`
+        : sessionCap < profileCap
+          ? `active cap of ₹${effectiveCap}`
+          : `budget of ₹${effectiveCap}`;
     return {
       ok: false,
       code: "BUDGET_EXCEEDED",

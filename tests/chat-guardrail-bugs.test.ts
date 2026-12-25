@@ -297,13 +297,13 @@ test("Transcript bug 9: 'yes' to increase-budget prompt with empty cart allows a
   }
 });
 
-test("Transcript bug 10: Hinglish 'haa' to budget-increase prompt unlocks >₹500 order cleanly", async () => {
+test("Transcript bug 10: Hinglish 'haa' to ₹571 budget-increase prompt caps override at ₹571 (not unlimited)", async () => {
   const { agent, commerce, makeUser, sim } = setup();
   const user = makeUser({ budget: 500 });
   // Empty cart -> reply "haa" to Hinglish budget increase prompt for ₹571
   const restore = mockGemini([
-    [{ functionCall: { name: "add_to_cart", args: { dish_id: "D0001", quantity: 2 } } }], // ₹720+ > ₹500
-    [{ text: "Added 2x Mysore Masala Dosa." }],
+    [{ functionCall: { name: "add_to_cart", args: { dish_id: "D0001", quantity: 2 } } }], // ₹720 > ₹571
+    [{ text: "₹720 exceeds the ₹571 approved cap." }],
   ]);
 
   try {
@@ -318,9 +318,14 @@ test("Transcript bug 10: Hinglish 'haa' to budget-increase prompt unlocks >₹50
     ]);
 
     assert.equal(res.toolTrace[0].tool, "add_to_cart");
-    assert.equal(res.toolTrace[0].ok, true, res.toolTrace[0].resultSummary);
+    assert.equal(res.toolTrace[0].ok, false);
+    assert.match(res.toolTrace[0].resultSummary, /approved cap of ₹571/);
     assert.equal(user.budget, 500);
-    assert.equal(commerce.getSessionConstraints(user.id).allowOverBudget, true);
+    assert.equal(commerce.getSessionConstraints(user.id).approvedBudgetOverride, 571);
+    assert.equal(commerce.getSessionConstraints(user.id).allowOverBudget, false);
+    // An item costing ₹389 (<= ₹571) IS allowed under the approved override
+    commerce.addToCart(user, { dish_id: "D0001", quantity: 1 });
+    assert.equal(commerce.viewCart(user).cart.total, 389);
   } finally {
     restore();
     sim.stopAll();
@@ -366,6 +371,35 @@ test("Transcript bug 11: Hinglish 'haa' unambiguously confirms presented preview
     assert.equal(commerce.listOrders(user).orders.length, 1);
   } finally {
     restore2();
+    sim.stopAll();
+  }
+});
+
+test("Transcript bug 12: 'yes' to ₹966 Pani Puri budget prompt caps override at ₹966 and blocks ₹3,602 dosa swap", async () => {
+  const { agent, commerce, makeUser, sim } = setup();
+  const user = makeUser({ budget: 500 });
+  const restore = mockGemini([
+    [{ functionCall: { name: "add_to_cart", args: { dish_id: "D0001", quantity: 10 } } }],
+    [{ text: "Sorry, ₹3,602 exceeds the ₹966 you approved." }],
+  ]);
+
+  try {
+    const res = await agent.run(user, [
+      {
+        role: "assistant",
+        content:
+          "The total for 10 plates of Pani Puri would be ₹966 (including tax), which exceeds your budget of ₹500.\n\nWould you like to increase your budget to cover this, or would you prefer to order a smaller quantity?",
+      },
+      { role: "user", content: "yes" },
+    ]);
+    assert.equal(res.toolTrace[0].tool, "add_to_cart");
+    assert.equal(res.toolTrace[0].ok, false);
+    assert.match(res.toolTrace[0].resultSummary, /BUDGET_EXCEEDED/);
+    assert.match(res.toolTrace[0].resultSummary, /approved cap of ₹966/);
+    assert.equal(commerce.viewCart(user).cart.items.length, 0);
+    assert.equal(user.budget, 500);
+  } finally {
+    restore();
     sim.stopAll();
   }
 });

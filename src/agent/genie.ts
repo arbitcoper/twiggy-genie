@@ -753,13 +753,15 @@ export class GenieAgent {
         ) ||
         prevAssistantMsg.match(
           /\bbudget(?:\s+ko)?\s+(?:₹|rs\.?\s*|inr\s*)?(\d{1,3}(?:,\d{3})+|\d{2,6})\s*(?:tak)?\s*(?:badha|bada)\b/i
+        ) ||
+        prevAssistantMsg.match(
+          /\b(?:would\s+be|total(?:\s+is|\s+comes\s+to|\s+would\s+be)?|brings?\s+your\s+(?:payable\s+)?total\s+to|payable\s+total(?:\s+is|\s+of)?)\s*(?:\*\*)?(?:₹|rs\.?\s*|inr\s*)(\d{1,3}(?:,\d{3})+|\d{2,6})\b/i
         );
       if (proposedCapMatch?.[1]) {
         const proposedCap = Number(proposedCapMatch[1].replace(/,/g, ""));
         if (Number.isFinite(proposedCap) && proposedCap > 0) {
           if (proposedCap > user.budget) {
-            this.commerce.setSessionBudgetCap(user.id, null);
-            this.commerce.setSessionAllowOverBudget(user.id, true);
+            this.commerce.setSessionApprovedBudgetOverride(user.id, proposedCap);
           } else {
             this.commerce.setSessionBudgetCap(user.id, proposedCap, { replace: true });
           }

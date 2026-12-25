@@ -48,6 +48,7 @@ export interface UserTurnSnapshot {
     exclusions: string[];
     maxTotal: number | null;
     allowOverBudget: boolean;
+    approvedBudgetOverride: number | null;
   } | null;
   existingOrderIds: Set<string>;
 }
@@ -55,7 +56,12 @@ export interface UserTurnSnapshot {
 export class CommerceService {
   private readonly sessionConstraints = new Map<
     string,
-    { exclusions: Set<string>; maxTotal: number | null; allowOverBudget: boolean }
+    {
+      exclusions: Set<string>;
+      maxTotal: number | null;
+      allowOverBudget: boolean;
+      approvedBudgetOverride: number | null;
+    }
   >();
 
   constructor(
@@ -67,12 +73,14 @@ export class CommerceService {
     exclusions: string[];
     maxTotal: number | null;
     allowOverBudget: boolean;
+    approvedBudgetOverride: number | null;
   } {
     const entry = this.sessionConstraints.get(userId);
     return {
       exclusions: entry ? [...entry.exclusions] : [],
       maxTotal: entry?.maxTotal ?? null,
       allowOverBudget: entry?.allowOverBudget ?? false,
+      approvedBudgetOverride: entry?.approvedBudgetOverride ?? null,
     };
   }
 
@@ -80,7 +88,7 @@ export class CommerceService {
     if (allergens.length === 0) return this.getSessionConstraints(userId).exclusions;
     let entry = this.sessionConstraints.get(userId);
     if (!entry) {
-      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false };
+      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false, approvedBudgetOverride: null };
       this.sessionConstraints.set(userId, entry);
     }
     for (const a of allergens) {
@@ -96,7 +104,7 @@ export class CommerceService {
   ): void {
     let entry = this.sessionConstraints.get(userId);
     if (!entry) {
-      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false };
+      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false, approvedBudgetOverride: null };
       this.sessionConstraints.set(userId, entry);
     }
     if (maxTotal === null) {
@@ -107,16 +115,33 @@ export class CommerceService {
       entry.maxTotal =
         options?.replace || !entry.maxTotal ? maxTotal : Math.min(entry.maxTotal, maxTotal);
       entry.allowOverBudget = false;
+      entry.approvedBudgetOverride = null;
     }
   }
 
   public setSessionAllowOverBudget(userId: string, allowed: boolean): void {
     let entry = this.sessionConstraints.get(userId);
     if (!entry) {
-      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false };
+      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false, approvedBudgetOverride: null };
       this.sessionConstraints.set(userId, entry);
     }
     entry.allowOverBudget = allowed;
+    if (allowed) entry.approvedBudgetOverride = null;
+  }
+
+  public setSessionApprovedBudgetOverride(userId: string, amount: number | null): void {
+    let entry = this.sessionConstraints.get(userId);
+    if (!entry) {
+      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false, approvedBudgetOverride: null };
+      this.sessionConstraints.set(userId, entry);
+    }
+    if (amount && amount > 0) {
+      entry.maxTotal = null;
+      entry.allowOverBudget = false;
+      entry.approvedBudgetOverride = amount;
+    } else {
+      entry.approvedBudgetOverride = null;
+    }
   }
 
   public clearSessionConstraints(userId: string): void {
@@ -146,6 +171,7 @@ export class CommerceService {
             exclusions: [...sc.exclusions],
             maxTotal: sc.maxTotal,
             allowOverBudget: sc.allowOverBudget,
+            approvedBudgetOverride: sc.approvedBudgetOverride,
           }
         : null,
       existingOrderIds,
@@ -185,6 +211,7 @@ export class CommerceService {
         exclusions: new Set(snapshot.sessionConstraints.exclusions),
         maxTotal: snapshot.sessionConstraints.maxTotal,
         allowOverBudget: snapshot.sessionConstraints.allowOverBudget,
+        approvedBudgetOverride: snapshot.sessionConstraints.approvedBudgetOverride,
       });
     } else {
       this.sessionConstraints.delete(user.id);
@@ -510,6 +537,7 @@ export class CommerceService {
     const budgetCheck = checkCartBudget(user, projectedSubtotal, {
       allowOverBudget: input.allow_over_budget || (session.allowOverBudget && !session.maxTotal),
       extraBudgetCap: session.maxTotal,
+      approvedBudgetOverride: session.approvedBudgetOverride,
     });
     if (!budgetCheck.ok) {
       throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
@@ -583,6 +611,7 @@ export class CommerceService {
         const budgetCheck = checkCartBudget(user, projectedSubtotal, {
           allowOverBudget: options?.allow_over_budget,
           extraBudgetCap: session.maxTotal,
+          approvedBudgetOverride: session.approvedBudgetOverride,
         });
         if (!budgetCheck.ok) {
           throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
@@ -655,6 +684,7 @@ export class CommerceService {
     const budgetCheck = checkCartBudget(user, cart.subtotal, {
       allowOverBudget: options?.allow_over_budget || (session.allowOverBudget && !session.maxTotal),
       extraBudgetCap: session.maxTotal,
+      approvedBudgetOverride: session.approvedBudgetOverride,
     });
     if (!budgetCheck.ok) {
       throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
@@ -863,6 +893,7 @@ export class CommerceService {
     const budgetCheck = checkCartBudget(user, cart.subtotal, {
       allowOverBudget: input.allow_over_budget || (session.allowOverBudget && !session.maxTotal),
       extraBudgetCap: session.maxTotal,
+      approvedBudgetOverride: session.approvedBudgetOverride,
     });
     if (!budgetCheck.ok) {
       throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
