@@ -111,6 +111,15 @@ All 8 tools publish both `inputSchema` and `outputSchema`. Expected errors (e.g.
 - [x] **G1 Streaming + Tool Trace** — SSE token streaming and collapsible per-tool cards in the web UI.
 - [x] **G2 Preference Memory** — Tracks `pastOrderDishIds` and feeds them into the Genie system prompt.
 - [x] **G3 Live Order Tracking** — Real-time SSE updates pushed via `/api/orders/stream/live` to both the **Orders** panel and in-place **chat tracking cards** (one card per placed/tracked order, fed from shared order state, duplicate/stale-safe, reconnect reconciliation, kept out of model history).
+- [x] **Bonus: Voice Input & Spoken Replies** — Browser-native Web Speech API (`en-IN` preferred): click-to-record **Mic** button beside the composer puts final transcripts into the **editable input** (never auto-sends), with **Done** / **Cancel** controls, draft preservation on errors/denied permission/unsupported browsers, deduplication, and late-result ignoring. Opt-in **Read replies aloud** toggle speaks completed replies once (Markdown/tables stripped; order IDs and payable totals preserved) with a distinct **Stop speaking** button that never triggers checkout or cancels Genie's response. Mic and speech playback are mutually exclusive.
+
+## Voice Controls & Browser Support
+
+- **Input:** Click **Mic** next to the chat composer to start (`en-IN`). Review/edit the transcript, then press **Send** manually. Partial transcripts, duplicate events, and late events after **Cancel** never send a message or trigger checkout. Typing and **Send** remain usable if permission is denied or the browser lacks `SpeechRecognition`.
+- **Output:** Toggle **Read replies aloud** (off by default) in the top bar. Final assistant replies are spoken once per completed turn (skipping streaming chunks, tool traces, raw Markdown, and SSE order-tracking events). Click **Stop speaking** (distinct from Genie's **Stop** rollback button) to silence playback immediately. Speech stops on mute, sign-out, or when starting the mic.
+- **Browser support:**
+  - **Chrome / Edge (Desktop & Android):** `SpeechRecognition` (`webkitSpeechRecognition`) + `speechSynthesis` (`en-IN` supported).
+  - **Safari / Firefox:** `speechSynthesis` works; `SpeechRecognition` availability varies by version — unsupported browsers fall back cleanly to typing + **Send**.
 
 ## ETA Approximation
 
@@ -126,7 +135,7 @@ Run the full unit, HTTP, mocked-provider, and official MCP SDK regression suite:
 ```bash
 npm test
 ```
-Latest result: **80/80 passed** (guardrails, diet/allergen normalization, one-time exclusions, closed restaurants, prompt injection sanitization, full payable budget & free-delivery boundaries, natural-language `₹1,000` cap, preview-address & line-item ETA binding across preview/reused preview/HTTP/MCP, SSE disconnect before second-confirmation ack, same-address reuse, atomic profile updates, official MCP SDK error handling, **direct MCP two-step high-value confirmation flow** (`₹2,521` + `₹2,000`/`₹2,001` boundary + concurrency/replay/wrong-user/expiry/cart/address guards), strict fulfillment eval assertions, chat transcript guardrail fixes, Hinglish `"haa"`/`"haan"` approvals, checkout confirmations with a provider configured, order receipts after provider timeouts, preview-only & browse-suggestion cart guards, atomic chat Stop rollback, and G3 live SSE chat + Orders panel tracking).
+Latest result: **84/84 passed** (guardrails, diet/allergen normalization, one-time exclusions, closed restaurants, prompt injection sanitization, full payable budget & free-delivery boundaries, natural-language `₹1,000` cap, preview-address & line-item ETA binding across preview/reused preview/HTTP/MCP, SSE disconnect before second-confirmation ack, same-address reuse, atomic profile updates, official MCP SDK error handling, direct MCP two-step high-value confirmation flow, strict fulfillment eval assertions, chat transcript guardrail fixes, Hinglish `"haa"`/`"haan"` approvals, checkout confirmations with a provider configured, order receipts after provider timeouts, preview-only & browse-suggestion cart guards, atomic chat Stop rollback, G3 live SSE chat + Orders panel tracking, and **voice input/spoken reply safety**).
 
 Run the reproducible 40-intent multi-turn eval suite (**reliably forces offline fallback even when `.env` contains live keys**):
 ```bash
@@ -154,7 +163,7 @@ npm run eval:offline
 | Constraint violations | **0** | 0 | 0 |
 | Non-empty carts / orders placed | 18 / 18 | 18 / 18 | — |
 | Avg tool calls | 4.08 | 4.08 | 3.10 |
-| Avg latency | 1.0 ms | 2.2 ms | 2,136.9 ms |
+| Avg latency | 1.1 ms | 2.2 ms | 2,136.9 ms |
 | Est. cost (USD) | \$0.00 | \$0.00 | \$0.00325 |
 
 > Historical live/mixed note (`2026-12-22`): `gemini-3.1-flash-lite` handled 3 intents, `openai/gpt-oss-120b` (Groq) handled 3 intents, and 34 fell back to `local-deterministic` when free-tier rate limits triggered.
