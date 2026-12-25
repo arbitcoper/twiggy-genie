@@ -135,7 +135,7 @@ function extractRequestedAddress(text: string): string | null {
       /\b(?:change|update|set|switch)\s+(?:the\s+|my\s+)?(?:delivery\s+)?address\s+to\s+(.+?)(?:\s+and\s+(?:tell\s+me|what(?:'s|\s+is)|show\s+me|check|give\s+me|share)\s+.*|\s+before\s+i\s+confirm.*|\s+please.*|\s*[.?!]*$)/i
     ) ??
     text.match(
-      /\bdeliver\s+to\s+(.+?)(?:\s+and\s+(?:tell\s+me|what(?:'s|\s+is)|show\s+me|check|give\s+me|share)\s+.*|\s+before\s+i\s+confirm.*|\s+please.*|\s*[.?!]*$)/i
+      /\b(?:deliver|send|ship)\s+to\s+(.+?)(?:\s+and\s+(?:tell\s+me|what(?:'s|\s+is)|show\s+me|check|give\s+me|share)\s+.*|\s+before\s+i\s+confirm.*|\s+please.*|\s*[.?!]*$)/i
     );
   if (!m?.[1]) return null;
   const cleaned = m[1]
@@ -152,9 +152,9 @@ export function isEtaOnlyRequest(text: string): boolean {
   // Exclude explicit address edits, order-ID tracking, and cart/order mutation requests
   if (isExplicitAddressChangeRequest(lower)) return false;
   if (/\bord-[a-z0-9]+\b/i.test(lower)) return false;
-  // Allow "for my order" / "of my order" / "on my order" / "for the order" / "my order's"
+  // Allow "for my order" / "of my order" / "on my order" / "my order's" / "my order ETA" / "the order delivery time"
   const withoutOrderNoun = lower.replace(
-    /\b(?:for|of|on)\s+(?:my|the|this)\s+order\b|\bmy\s+order'?s\b/g,
+    /\b(?:for|of|on)\s+(?:my|the|this)\s+order\b|\b(?:my|the|this)\s+order(?:'s|\s+(?:eta|delivery\s+time))\b/g,
     ""
   );
   if (
@@ -1822,17 +1822,9 @@ export class GenieAgent {
     }
 
     // 5b. Delivery address edit with existing cart: preserve items & produce a fresh preview
-    const addrMatch = latest.match(
-      /\b(?:change|update|set|switch)\s+(?:the\s+|my\s+)?(?:delivery\s+)?address\s+to\s+(.+?)(?:\s+and\s+(?:tell\s+me|what(?:'s|\s+is)|show\s+me|check|give\s+me|share)\s+.*|\s+before\s+i\s+confirm.*|\s+please.*|\s*[.?!]*$)/i
-    ) ?? latest.match(
-      /\bdeliver\s+to\s+(.+?)(?:\s+and\s+(?:tell\s+me|what(?:'s|\s+is)|show\s+me|check|give\s+me|share)\s+.*|\s+before\s+i\s+confirm.*|\s+please.*|\s*[.?!]*$)/i
-    );
-    if (addrMatch && currentCart.items.length > 0) {
-      const requestedAddr = addrMatch[1]
-        .replace(/\s+and\s+(?:tell\s+me|what(?:'s|\s+is)|show\s+me|check|give\s+me|share)\s+.*$/i, "")
-        .replace(/\s+instead\b.*$/i, "")
-        .trim()
-        .replace(/[.,!?]+$/, "");
+    const fallbackRequestedAddr = extractRequestedAddress(latest);
+    if (fallbackRequestedAddr && currentCart.items.length > 0) {
+      const requestedAddr = fallbackRequestedAddr;
       if (!requestedAddr || requestedAddr.length < 3 || /^(?:something|somewhere|new|another|different)$/i.test(requestedAddr)) {
         const existingConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
         if (existingConf) pendingConfirmation = existingConf;

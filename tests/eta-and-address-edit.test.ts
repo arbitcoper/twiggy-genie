@@ -131,8 +131,13 @@ test("Fallback: 'What is the ETA for my order' (with/without '?') stays read-onl
     conf.secondPromptPresented = false;
     const origExp = conf.expiresAt;
 
-    // Before ack: with and without '?'
-    for (const q of ["What is the ETA for my order", "What is the ETA for my order?"]) {
+    // Before ack: with and without '?' (including "What is my order ETA")
+    for (const q of [
+      "What is the ETA for my order",
+      "What is the ETA for my order?",
+      "What is my order ETA",
+      "What is my order ETA?",
+    ]) {
       const r = await postChatSse(baseUrl, headers, [{ role: "user", content: q }]);
       assert.equal(r.streamedText.trim(), r.done.reply.trim(), q);
       assert.match(r.done.reply, /minutes/i, q);
@@ -153,15 +158,19 @@ test("Fallback: 'What is the ETA for my order' (with/without '?') stays read-onl
       assert.equal(orders.length, 0, q);
     }
 
-    // After ack: state stays preserved
+    // After ack: state stays preserved (both phrasings)
     await fetch(`${baseUrl}/api/orders/confirmations/${prev.confirmation_id}/ack`, {
       method: "POST",
       headers,
       body: JSON.stringify({ approval_stage: 1 }),
     });
-    const rAfter = await postChatSse(baseUrl, headers, [{ role: "user", content: "What is the ETA for my order" }]);
-    assert.equal(rAfter.streamedText.trim(), rAfter.done.reply.trim());
-    assert.equal(store.confirmations.get(prev.confirmation_id)!.secondPromptPresented, true);
+    for (const q of ["What is the ETA for my order", "What is my order ETA", "What is my order ETA?"]) {
+      const rAfter = await postChatSse(baseUrl, headers, [{ role: "user", content: q }]);
+      assert.equal(rAfter.streamedText.trim(), rAfter.done.reply.trim(), q);
+      assert.equal(store.confirmations.get(prev.confirmation_id)!.secondPromptPresented, true, q);
+      assert.equal(store.confirmations.get(prev.confirmation_id)!.approvalStage, 1, q);
+      assert.equal(store.confirmations.get(prev.confirmation_id)!.expiresAt, origExp, q);
+    }
 
     // Positive control: explicit order ID still uses track_order
     const trackUser = await createProfile(baseUrl, 500);
@@ -443,6 +452,138 @@ test("Combined address edit + ETA runs deterministically even when Gemini is con
 
     const orders = ((await (await fetch(`${baseUrl}/api/orders`, { headers })).json()) as { orders: unknown[] }).orders;
     assert.equal(orders.length, 0);
+  } finally {
+    (CONFIG as { geminiApiKey: string }).geminiApiKey = origGem;
+    (CONFIG as { openaiApiKey: string }).openaiApiKey = origOai;
+    globalThis.fetch = origFetch;
+    await close();
+  }
+});
+
+test("'Send to Electronic City, Bengaluru and tell me the delivery ETA?' works in fallback and with provider configured", async () => {
+  const { baseUrl, close } = await startServer();
+  const origGem = CONFIG.geminiApiKey;
+  const origOai = CONFIG.openaiApiKey;
+  const origFetch = globalThis.fetch;
+
+  const runScenario = async (withProvider: boolean) => {
+    let llmCalls = 0;
+    (CONFIG as { geminiApiKey: string }).geminiApiKey = withProvider ? "mock-gem" : "";
+    (CONFIG as { openaiApiKey: string }).openaiApiKey = "";
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = typeof url === "string" ? url : url.toString();
+      if (u.includes("generativelanguage.googleapis.com")) {
+        llmCalls++;
+        throw new Error("LLM should not be called for deterministic 'Send to ... and tell me the delivery ETA?'");
+      }
+      return origFetch(url, init);
+    }) as typeof globalThis.fetch;
+
+    const headers = await createProfile(baseUrl, 5000);
+    await fetch(`${baseUrl}/api/cart/items`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ dish_id: "D0001", quantity: 7 }),
+    });
+    const mgPrev = (await (
+      await fetch(`${baseUrl}/api/orders/preview`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ delivery_address: "MG Road, Bengaluru" }),
+      })
+    ).json()) as { confirmation_id: string };
+    store.confirmations.get(mgPrev.confirmation_id)!.presented = true;
+    store.confirmations.get(mgPrev.confirmation_id)!.approvalStage = 1;
+    store.confirmations.get(mgPrev.confirmation_id)!.secondPromptPresented = true;
+
+    const rEdit = await postChatSse(baseUrl, headers, [
+      {
+        role: "user",
+        content: "Send to Electronic City, Bengaluru and tell me the delivery ETA?",
+      },
+    ]);
+    assert.equal(llmCalls, 0);
+    assert.equal(rEdit.done.provider, "local-action");
+    assert.equal(rEdit.streamedText.trim(), rEdit.done.reply.trim());
+    assert.match(rEdit.done.reply, /Electronic City, Bengaluru/);
+    assert.match(rEdit.done.reply, /70\s*min/i);
+    assert.match(rEdit.done.reply, /2,521/);
+    const ecCid = rEdit.done.pendingConfirmation!.confirmationId;
+    assert.notEqual(ecCid, mgPrev.confirmation_id);
+    assert.equal(store.confirmations.get(ecCid)!.deliveryAddress, "Electronic City, Bengaluru");
+    assert.equal(store.confirmations.get(ecCid)!.estimatedEtaMinutes, 70);
+    assert.equal(store.confirmations.get(ecCid)!.approvalStage, 0);
+    assert.equal(store.confirmations.get(ecCid)!.secondPromptPresented, false);
+
+    // Saved profile address remains MG Road
+    const profile = ((await (await fetch(`${baseUrl}/api/auth/me`, { headers })).json()) as {
+      user: { address: string };
+    }).user;
+    assert.equal(profile.address, "MG Road, Bengaluru");
+
+    // Stale ack for old MG Road confirmation returns 409
+    const staleAck = await fetch(`${baseUrl}/api/orders/confirmations/${mgPrev.confirmation_id}/ack`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ approval_stage: 1 }),
+    });
+    assert.equal(staleAck.status, 409);
+
+    const getOrders = async () =>
+      ((await (await fetch(`${baseUrl}/api/orders`, { headers })).json()) as {
+        orders: Array<{ orderId: string; total: number; deliveryAddress: string; estimatedEtaMinutes: number }>;
+      }).orders;
+    assert.equal((await getOrders()).length, 0);
+
+    // Complete with two separate approvals (offline fallback to test deterministic state machine)
+    (CONFIG as { geminiApiKey: string }).geminiApiKey = "";
+    const t1 = await postChatSse(baseUrl, headers, [
+      { role: "assistant", content: rEdit.done.reply },
+      { role: "user", content: "haa" },
+    ]);
+    assert.equal((await getOrders()).length, 0);
+    await postChatSse(baseUrl, headers, [
+      { role: "assistant", content: rEdit.done.reply },
+      { role: "user", content: "haa" },
+      { role: "assistant", content: t1.done.reply },
+      { role: "user", content: "haan" },
+    ]);
+    assert.equal((await getOrders()).length, 0);
+
+    const ackOk = await fetch(`${baseUrl}/api/orders/confirmations/${ecCid}/ack`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ approval_stage: 1 }),
+    });
+    assert.equal(ackOk.status, 200);
+    const t2 = await postChatSse(baseUrl, headers, [
+      { role: "assistant", content: rEdit.done.reply },
+      { role: "user", content: "haa" },
+      { role: "assistant", content: t1.done.reply },
+      { role: "user", content: "haan" },
+    ]);
+    const orders = await getOrders();
+    assert.equal(orders.length, 1);
+    assert.equal(orders[0].deliveryAddress, "Electronic City, Bengaluru");
+    assert.equal(orders[0].estimatedEtaMinutes, 70);
+    assert.equal(orders[0].total, 2521);
+    assert.equal(t2.streamedText.trim(), t2.done.reply.trim());
+    assert.ok(t2.done.reply.includes(orders[0].orderId));
+    assert.ok(t2.done.reply.includes("₹2521"));
+
+    // Replay leaves 1 order
+    await postChatSse(baseUrl, headers, [
+      { role: "assistant", content: rEdit.done.reply },
+      { role: "user", content: "haa" },
+      { role: "assistant", content: t1.done.reply },
+      { role: "user", content: "haan" },
+    ]);
+    assert.equal((await getOrders()).length, 1);
+  };
+
+  try {
+    await runScenario(false);
+    await runScenario(true);
   } finally {
     (CONFIG as { geminiApiKey: string }).geminiApiKey = origGem;
     (CONFIG as { openaiApiKey: string }).openaiApiKey = origOai;
