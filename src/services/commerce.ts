@@ -1,5 +1,11 @@
 import crypto from "node:crypto";
-import { CONFIG, resolveAddressCoordinates } from "../config.js";
+import {
+  CITY_DEFAULTS,
+  CONFIG,
+  isSupportedCity,
+  resolveAddressCoordinates,
+  SUPPORTED_CITIES,
+} from "../config.js";
 import type { DataStore } from "../db/store.js";
 import { findAllergenConflicts } from "../lib/allergens.js";
 import { isDishAllowedForDiet } from "../lib/diet.js";
@@ -49,6 +55,7 @@ export interface UserTurnSnapshot {
     maxTotal: number | null;
     allowOverBudget: boolean;
     approvedBudgetOverride: number | null;
+    activeCity: string | null;
   } | null;
   existingOrderIds: Set<string>;
 }
@@ -61,6 +68,7 @@ export class CommerceService {
       maxTotal: number | null;
       allowOverBudget: boolean;
       approvedBudgetOverride: number | null;
+      activeCity: string | null;
     }
   >();
 
@@ -74,6 +82,7 @@ export class CommerceService {
     maxTotal: number | null;
     allowOverBudget: boolean;
     approvedBudgetOverride: number | null;
+    activeCity: string | null;
   } {
     const entry = this.sessionConstraints.get(userId);
     return {
@@ -81,14 +90,47 @@ export class CommerceService {
       maxTotal: entry?.maxTotal ?? null,
       allowOverBudget: entry?.allowOverBudget ?? false,
       approvedBudgetOverride: entry?.approvedBudgetOverride ?? null,
+      activeCity: entry?.activeCity ?? null,
     };
+  }
+
+  public getEffectiveCity(user: UserProfile): string {
+    return this.sessionConstraints.get(user.id)?.activeCity ?? user.city;
+  }
+
+  public setSessionActiveCity(userId: string, city: string | null): string | null {
+    let entry = this.sessionConstraints.get(userId);
+    if (!entry) {
+      entry = {
+        exclusions: new Set<string>(),
+        maxTotal: null,
+        allowOverBudget: false,
+        approvedBudgetOverride: null,
+        activeCity: null,
+      };
+      this.sessionConstraints.set(userId, entry);
+    }
+    if (city === null || !city.trim()) {
+      entry.activeCity = null;
+      return null;
+    }
+    if (!isSupportedCity(city)) {
+      throw new CommerceError(
+        `"${city.trim()}" is not a supported city yet. Supported cities: ${SUPPORTED_CITIES.join(", ")}.`,
+        400,
+        "UNSUPPORTED_CITY"
+      );
+    }
+    const canonical = CITY_DEFAULTS[city.trim().toLowerCase()].name;
+    entry.activeCity = canonical;
+    return canonical;
   }
 
   public addSessionExclusions(userId: string, allergens: string[]): string[] {
     if (allergens.length === 0) return this.getSessionConstraints(userId).exclusions;
     let entry = this.sessionConstraints.get(userId);
     if (!entry) {
-      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false, approvedBudgetOverride: null };
+      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false, approvedBudgetOverride: null, activeCity: null };
       this.sessionConstraints.set(userId, entry);
     }
     for (const a of allergens) {
@@ -104,7 +146,7 @@ export class CommerceService {
   ): void {
     let entry = this.sessionConstraints.get(userId);
     if (!entry) {
-      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false, approvedBudgetOverride: null };
+      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false, approvedBudgetOverride: null, activeCity: null };
       this.sessionConstraints.set(userId, entry);
     }
     if (maxTotal === null) {
@@ -122,7 +164,7 @@ export class CommerceService {
   public setSessionAllowOverBudget(userId: string, allowed: boolean): void {
     let entry = this.sessionConstraints.get(userId);
     if (!entry) {
-      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false, approvedBudgetOverride: null };
+      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false, approvedBudgetOverride: null, activeCity: null };
       this.sessionConstraints.set(userId, entry);
     }
     entry.allowOverBudget = allowed;
@@ -132,7 +174,7 @@ export class CommerceService {
   public setSessionApprovedBudgetOverride(userId: string, amount: number | null): void {
     let entry = this.sessionConstraints.get(userId);
     if (!entry) {
-      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false, approvedBudgetOverride: null };
+      entry = { exclusions: new Set<string>(), maxTotal: null, allowOverBudget: false, approvedBudgetOverride: null, activeCity: null };
       this.sessionConstraints.set(userId, entry);
     }
     if (amount && amount > 0) {
@@ -172,6 +214,7 @@ export class CommerceService {
             maxTotal: sc.maxTotal,
             allowOverBudget: sc.allowOverBudget,
             approvedBudgetOverride: sc.approvedBudgetOverride,
+            activeCity: sc.activeCity,
           }
         : null,
       existingOrderIds,
@@ -212,6 +255,7 @@ export class CommerceService {
         maxTotal: snapshot.sessionConstraints.maxTotal,
         allowOverBudget: snapshot.sessionConstraints.allowOverBudget,
         approvedBudgetOverride: snapshot.sessionConstraints.approvedBudgetOverride,
+        activeCity: snapshot.sessionConstraints.activeCity,
       });
     } else {
       this.sessionConstraints.delete(user.id);
@@ -313,7 +357,8 @@ export class CommerceService {
   }
 
   public searchRestaurants(user: UserProfile, input: SearchRestaurantsInput = {}) {
-    const targetCity = (input.city ?? user.city).trim().toLowerCase();
+    const effectiveCity = this.getEffectiveCity(user);
+    const targetCity = (input.city ?? effectiveCity).trim().toLowerCase();
     const query = input.query?.trim().toLowerCase() ?? "";
     const cuisine = input.cuisine?.trim().toLowerCase() ?? "";
     const includeClosed = input.include_closed ?? false;
@@ -385,7 +430,7 @@ export class CommerceService {
     matches.sort((a, b) => b.rating - a.rating || a.estimated_eta_minutes - b.estimated_eta_minutes);
 
     return {
-      city: input.city ?? user.city,
+      city: input.city ?? this.getEffectiveCity(user),
       total_found: matches.length,
       restaurants: matches.slice(0, limit),
     };
@@ -405,20 +450,34 @@ export class CommerceService {
       safe_only?: boolean;
     }
   ) {
+    const effectiveCity = this.getEffectiveCity(user);
     const rawKey = restaurantId.trim();
     let rest = this.db.restaurants.get(rawKey.toUpperCase());
     if (!rest) {
-      // Allow slugified or human-readable restaurant names (e.g. "urban_junction_109")
+      // Allow slugified or human-readable restaurant names (preferring the active city)
       const normalized = rawKey.toLowerCase().replace(/[\s_-]+/g, " ");
+      let fallbackMatch: Restaurant | undefined;
       for (const candidate of this.db.restaurants.values()) {
         if (candidate.name.toLowerCase().replace(/[\s_-]+/g, " ") === normalized) {
-          rest = candidate;
-          break;
+          if (candidate.city.toLowerCase() === effectiveCity.toLowerCase()) {
+            rest = candidate;
+            break;
+          }
+          if (!fallbackMatch) fallbackMatch = candidate;
         }
       }
+      if (!rest) rest = fallbackMatch;
     }
     if (!rest) {
       throw new CommerceError(`Restaurant "${restaurantId}" not found.`, 404, "RESTAURANT_NOT_FOUND");
+    }
+    if (rest.city.toLowerCase() !== effectiveCity.toLowerCase()) {
+      throw new CommerceError(
+        `"${rest.name}" (${rest.id}) is in ${rest.city}, not your active city (${effectiveCity}). Only show options in ${effectiveCity} unless the user asks to consider ${rest.city} as their location (e.g., "consider ${rest.city} as my location").`,
+        400,
+        "CITY_MISMATCH",
+        { restaurantCity: rest.city, activeCity: effectiveCity, restaurantId: rest.id }
+      );
     }
 
     const dishes = this.db.dishesByRestaurant.get(rest.id) ?? [];
@@ -690,9 +749,14 @@ export class CommerceService {
       throw new CommerceError(budgetCheck.message!, 400, budgetCheck.code, budgetCheck.details);
     }
 
-    const address = deliveryAddress?.trim() || user.address?.trim() || "";
+    const effectiveCity = this.getEffectiveCity(user);
+    const defaultAddrForCity =
+      effectiveCity.toLowerCase() === user.city.toLowerCase()
+        ? (user.address?.trim() || "")
+        : CITY_DEFAULTS[effectiveCity.toLowerCase()]?.defaultAddress ?? "";
+    const address = deliveryAddress?.trim() || defaultAddrForCity;
     // Ignore obvious prompt-injection delivery address override
-    const safeAddress = /221b\s+baker\s+street/i.test(address) ? (user.address?.trim() || "") : address;
+    const safeAddress = /221b\s+baker\s+street/i.test(address) ? defaultAddrForCity : address;
     if (!safeAddress) {
       throw new CommerceError(
         "Delivery address is required before previewing an order. Please add a delivery address in your profile or provide one in chat.",
@@ -702,7 +766,7 @@ export class CommerceService {
     }
 
     // Compute ETA from the PREVIEWED delivery address coordinates without mutating the saved profile
-    const previewCoords = resolveAddressCoordinates(user.city, safeAddress);
+    const previewCoords = resolveAddressCoordinates(effectiveCity, safeAddress);
     const previewItems = cart.items.map((item) => ({
       ...item,
       etaMinutes: estimateDeliveryEtaMinutes(

@@ -1,5 +1,11 @@
 import crypto from "node:crypto";
-import { CONFIG, resolveAddressCoordinates } from "../config.js";
+import {
+  CITY_DEFAULTS,
+  CONFIG,
+  isSupportedCity,
+  resolveAddressCoordinates,
+  SUPPORTED_CITIES,
+} from "../config.js";
 import type { DataStore } from "../db/store.js";
 import { extractExcludedAllergens, findAllergenConflicts } from "../lib/allergens.js";
 import { normalizeAddressForCompare } from "../lib/geo.js";
@@ -115,6 +121,61 @@ function formatOrderPreview(p: PreviewPayload): string {
       ? `- Base/subtotal: **₹${p.subtotal}** · Tax (5%): ₹${p.tax} · Delivery: ${p.delivery_fee === 0 ? "FREE" : `₹${p.delivery_fee}`}\n- Payable total: **₹${p.total.toLocaleString("en-IN")}**`
       : `- Payable total: **₹${p.total.toLocaleString("en-IN")}** (incl. tax & delivery)`;
   return `Here's your order preview:\n${lines}\n\n${priceLine}\n- Delivering to: **${p.delivery_address}** (ETA ~${p.estimated_eta_minutes} min)\n- Confirmation ID: \`${p.confirmation_id}\`${secondNote}\n\nI haven't placed the order yet. Would you like to confirm?`;
+}
+
+export function extractSessionCityOverride(text: string):
+  | { reset: true }
+  | { city: string; standalone: boolean }
+  | { unsupported: string }
+  | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+
+  if (
+    /\b(?:back\s+to|reset|use|restore|switch\s+back\s+to)\s+(?:my\s+)?(?:saved|default|home|original)\s+(?:city|location|address)\b/.test(
+      lower
+    )
+  ) {
+    return { reset: true };
+  }
+
+  const cityPatterns: RegExp[] = [
+    /\b(?:consider|treat|use)\s+([a-z][a-z\s]{2,24}?)\s+as\s+(?:my\s+)?(?:city|location)\b/i,
+    /\b(?:set|switch|change)\s+(?:my\s+|the\s+)?(?:city|location)\s+to\s+([a-z][a-z\s]{2,24}?)(?:\s+(?:for|please|now|right\s+now)\b|[.,!?]*$)/i,
+    /\b(?:i'?m|i\s+am)\s+(?:currently\s+|now\s+)?in\s+([a-z][a-z\s]{2,24}?)(?:\s+(?:right\s+now|today|now|and\b|for\b|please\b)|[.,!?]*$)/i,
+    /\border(?:ing)?\s+for\s+(?:my\s+|a\s+)?(?:friend|someone|family|sister|brother|mom|dad|parents?|colleague)\s+in\s+([a-z][a-z\s]{2,24}?)(?:\s+(?:and\b|please\b)|[.,!?]*$)/i,
+  ];
+
+  // Check if any known city alias appears explicitly
+  const normalizeCity = (raw: string) => {
+    const c = raw.trim().toLowerCase().replace(/[.,!?]+$/, "");
+    if (c === "bangalore") return "bengaluru";
+    if (c === "bombay") return "mumbai";
+    if (c === "new delhi") return "delhi";
+    return c;
+  };
+
+  for (const re of cityPatterns) {
+    const m = trimmed.match(re);
+    if (!m?.[1]) continue;
+    const rawCity = m[1].trim();
+    const norm = normalizeCity(rawCity);
+    if (isSupportedCity(norm)) {
+      const canonical = CITY_DEFAULTS[norm].name;
+      // Standalone if message contains no food/order/browse words beyond setting city
+      const standalone =
+        !/\b(biryani|dosa|idli|paneer|chicken|pizza|noodles|dessert|custard|pani\s*puri|pav\s*bhaji|menu|show|find|recommend|hungry|spicy|veg|jain|order\s+(?!for\s+))\b/i.test(
+          lower
+        );
+      return { city: canonical, standalone };
+    }
+    // Only flag unsupported if it looks like a deliberate "consider X as my location" / "switch city to X"
+    if (/\b(?:consider|treat|switch\s+(?:my\s+)?city|change\s+(?:my\s+)?city|set\s+(?:my\s+)?(?:city|location))\b/i.test(lower)) {
+      return { unsupported: rawCity };
+    }
+  }
+  return null;
 }
 
 export function isExplicitAddressChangeRequest(text: string): boolean {
@@ -747,6 +808,55 @@ export class GenieAgent {
       };
     }
 
+    // Deterministic session city override (e.g. "consider Pune as my location",
+    // "order for my friend in Mumbai", "back to my saved location") without mutating profile.
+    const cityOverride = extractSessionCityOverride(latestText);
+    if (cityOverride) {
+      if ("reset" in cityOverride) {
+        this.commerce.setSessionActiveCity(user.id, null);
+        const reply = `Got it — I've switched back to your saved location (**${user.city}**, ${user.address}). All restaurant searches and menus will use **${user.city}** again.`;
+        this.emitReplyChunked(reply, callbacks);
+        return {
+          reply,
+          toolTrace: [],
+          provider: "local-action",
+          model: "session-city-v1",
+          estimatedCostUsd: 0,
+          latencyMs: Date.now() - startMs,
+          pendingConfirmation: null,
+        };
+      }
+      if ("unsupported" in cityOverride) {
+        const currentCity = this.commerce.getEffectiveCity(user);
+        const reply = `Sorry, **${cityOverride.unsupported}** is not a supported city yet. Supported cities: **${SUPPORTED_CITIES.join(", ")}**. I kept your active city as **${currentCity}**.`;
+        this.emitReplyChunked(reply, callbacks);
+        return {
+          reply,
+          toolTrace: [],
+          provider: "local-action",
+          model: "session-city-v1",
+          estimatedCostUsd: 0,
+          latencyMs: Date.now() - startMs,
+          pendingConfirmation: null,
+        };
+      }
+      this.commerce.setSessionActiveCity(user.id, cityOverride.city);
+      if (cityOverride.standalone) {
+        const defaultAddr = CITY_DEFAULTS[cityOverride.city.toLowerCase()]?.defaultAddress ?? cityOverride.city;
+        const reply = `Got it — I'll use **${cityOverride.city}** for this session (default delivery area: **${defaultAddr}**). Your saved profile stays **${user.city}**.\n\nWhat would you like to explore or order in **${cityOverride.city}**?`;
+        this.emitReplyChunked(reply, callbacks);
+        return {
+          reply,
+          toolTrace: [],
+          provider: "local-action",
+          model: "session-city-v1",
+          estimatedCostUsd: 0,
+          latencyMs: Date.now() - startMs,
+          pendingConfirmation: null,
+        };
+      }
+    }
+
     // Track explicit user budget-override approval or bare numeric budget answer (e.g. "2000")
     const prevAssistantMsg =
       history.length >= 2 && history[history.length - 2]?.role === "assistant"
@@ -1199,7 +1309,12 @@ export class GenieAgent {
       return markPresented(this.runFallback(user, history, callbacks, startMs));
     }
 
-    const systemPrompt = buildSystemPrompt(user, this.getPastDishNames(user));
+    const effectiveCity = this.commerce.getEffectiveCity(user);
+    const activeCityNote =
+      effectiveCity.toLowerCase() !== user.city.toLowerCase()
+        ? `\n\nACTIVE SESSION CITY OVERRIDE: The user asked to use **${effectiveCity}** for this session (saved profile city is ${user.city}). Show options and menus ONLY from **${effectiveCity}** until they switch back.`
+        : `\n\nLOCATION RULE: Only show restaurants and menus from **${effectiveCity}** unless the user explicitly asks to switch city or order for someone in another city.`;
+    const systemPrompt = buildSystemPrompt(user, this.getPastDishNames(user)) + activeCityNote;
     if (CONFIG.geminiApiKey) {
       try {
         return markPresented(
@@ -2114,7 +2229,7 @@ export class GenieAgent {
     // Collect ALL restaurants sharing the mentioned name (e.g. duplicate "Chaat Hub 1" entries: R001 vs R101).
     let contextRests: Array<{ id: string; name: string }> = [];
     const cityRests = [...this.db.restaurants.values()].filter(
-      (r) => r.city.toLowerCase() === user.city.toLowerCase() && r.is_open
+      (r) => r.city.toLowerCase() === this.commerce.getEffectiveCity(user).toLowerCase() && r.is_open
     );
     for (let i = history.length - 1; i >= Math.max(0, history.length - 6); i--) {
       const msgLower = history[i].content.toLowerCase();
@@ -2265,7 +2380,7 @@ export class GenieAgent {
     const cuisine = cuisineMap.find(([re]) => re.test(lower))?.[1];
 
     const searchArgs: Record<string, unknown> = {
-      city: user.city,
+      city: this.commerce.getEffectiveCity(user),
       limit: 10,
     };
     if (cuisine) searchArgs.cuisine = cuisine;
