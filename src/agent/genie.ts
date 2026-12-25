@@ -2084,6 +2084,159 @@ export class GenieAgent {
       );
     }
 
+    // 8b. Multi-item request with recent restaurant context (e.g. "one panipuri special and two pav bhaji large"
+    //     right after viewing Chaat Hub 1's menu). Prevents fallback from dropping items or switching restaurants.
+    const wordToNum: Record<string, number> = {
+      one: 1,
+      two: 2,
+      three: 3,
+      four: 4,
+      five: 5,
+      six: 6,
+      seven: 7,
+      eight: 8,
+      nine: 9,
+      ten: 10,
+    };
+    const normalizeDishText = (s: string) =>
+      s
+        .toLowerCase()
+        .replace(/panipuri/g, "pani puri")
+        .replace(/pavbhaji/g, "pav bhaji")
+        .replace(/[^a-z0-9\s]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    const maxPriceMulti = statedCapInTurn ?? effectiveMaxCap;
+    const isJainMulti = /\bjain\b/i.test(lower) || user.diet === "jain";
+
+    // Look back through recent conversation history for matching restaurant(s) in the user's city.
+    // Collect ALL restaurants sharing the mentioned name (e.g. duplicate "Chaat Hub 1" entries: R001 vs R101).
+    let contextRests: Array<{ id: string; name: string }> = [];
+    const cityRests = [...this.db.restaurants.values()].filter(
+      (r) => r.city.toLowerCase() === user.city.toLowerCase() && r.is_open
+    );
+    for (let i = history.length - 1; i >= Math.max(0, history.length - 6); i--) {
+      const msgLower = history[i].content.toLowerCase();
+      const idMatch = msgLower.match(/\b(r\d{3})\b/i);
+      if (idMatch) {
+        const byId = cityRests.find((r) => r.id.toLowerCase() === idMatch[1].toLowerCase());
+        if (byId) {
+          contextRests = [{ id: byId.id, name: byId.name }];
+          break;
+        }
+      }
+      const matchedByName = cityRests.filter((r) => {
+        const escaped = r.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return new RegExp(`\\b${escaped}\\b`).test(msgLower);
+      });
+      if (matchedByName.length > 0) {
+        const maxLen = Math.max(...matchedByName.map((r) => r.name.length));
+        contextRests = matchedByName
+          .filter((r) => r.name.length === maxLen)
+          .map((r) => ({ id: r.id, name: r.name }));
+        break;
+      }
+    }
+
+    const rawClauses = /\band\b|,/i.test(latest)
+      ? latest
+          .split(/\s+(?:and|&|\+)\s+|,\s*/i)
+          .map((c) => c.trim())
+          .filter((c) => c.length >= 3)
+      : [];
+    const parsedClauses = rawClauses
+      .map((clause) => {
+        const norm = normalizeDishText(clause);
+        const m = norm.match(/^(?:(?:order|add|get|give\s+me|want|need|i\s+want|please)\s+)*(?:(one|two|three|four|five|six|seven|eight|nine|ten|\d{1,2})\s+(?:x\s+|plates?\s+of\s+|bowls?\s+of\s+|orders?\s+of\s+)?)?(.+)$/i);
+        if (!m) return null;
+        const qty = m[1] ? (wordToNum[m[1].toLowerCase()] ?? Number(m[1])) : 1;
+        const query = m[2].replace(/\s+(?:please|from\s+.+)$/i, "").trim();
+        if (!query || query.length < 3) return null;
+        return { qty: Math.max(1, Math.min(50, qty)), query };
+      })
+      .filter((x): x is { qty: number; query: string } => Boolean(x));
+
+    if (parsedClauses.length >= 2 && contextRests.length > 0) {
+      const sizeWords = new Set(["special", "regular", "large", "small", "combo", "mini", "full", "half", "plate", "plates"]);
+      for (const contextRest of contextRests) {
+        const menuExec = this.executeTool(
+          user,
+          "get_menu",
+          {
+            restaurant_id: contextRest.id,
+            safe_only: true,
+            ...(isJainMulti ? { jain_only: true } : {}),
+          },
+          callbacks,
+          latest
+        );
+        toolTrace.push(menuExec.trace);
+        const dishes =
+          ((menuExec.data as {
+            dishes?: Array<{ id: string; name: string; price: number; eta_minutes: number; spice_level: number }>;
+          }).dishes) ?? [];
+        if (dishes.length === 0) continue;
+
+        const matched: Array<{
+          dish: { id: string; name: string; price: number; eta_minutes: number; spice_level: number };
+          qty: number;
+        }> = [];
+        for (const cl of parsedClauses) {
+          const tokens = cl.query.split(/\s+/).filter((t) => t.length >= 2);
+          const coreTokens = tokens.filter((t) => !sizeWords.has(t));
+          const scored = dishes
+            .map((d) => {
+              const dn = normalizeDishText(d.name);
+              const score = tokens.reduce((acc, t) => acc + (dn.includes(t) ? 1 : 0), 0);
+              const exact = dn === cl.query ? 10 : 0;
+              const coreOk = coreTokens.length === 0 || coreTokens.every((t) => dn.includes(t));
+              const allMatch = tokens.every((t) => dn.includes(t));
+              return { dish: d, score: score + exact, allMatch, coreOk };
+            })
+            .filter((s) => s.coreOk && s.score > 0)
+            .sort((a, b) => Number(b.allMatch) - Number(a.allMatch) || b.score - a.score || a.dish.price - b.dish.price);
+          if (scored[0]) {
+            matched.push({ dish: scored[0].dish, qty: cl.qty });
+          }
+        }
+        if (matched.length === parsedClauses.length) {
+          const combinedSubtotal = matched.reduce((sum, m) => sum + m.dish.price * m.qty, 0);
+          const combinedPayable = computePayableTotal(combinedSubtotal);
+          if (maxPriceMulti && combinedPayable.total > maxPriceMulti) {
+            const summary = matched.map((m) => `${m.qty}x ${m.dish.name} (₹${m.dish.price * m.qty})`).join(", ");
+            return finish(
+              `At **${contextRest.name}**, ${summary} comes to **₹${combinedPayable.total}** (subtotal ₹${combinedPayable.subtotal} + tax ₹${combinedPayable.tax} + delivery ${combinedPayable.deliveryFee === 0 ? "FREE" : `₹${combinedPayable.deliveryFee}`}), which exceeds your budget of **₹${maxPriceMulti}**. Would you like to increase your budget to ₹${combinedPayable.total} or reduce the quantities?`
+            );
+          }
+          for (const m of matched) {
+            const addExec = this.executeTool(
+              user,
+              "add_to_cart",
+              { dish_id: m.dish.id, quantity: m.qty },
+              callbacks,
+              latest
+            );
+            toolTrace.push(addExec.trace);
+            if (!addExec.ok) return finish((addExec.data as { error: string }).error);
+          }
+          const previewExec = this.executeTool(user, "preview_order", {}, callbacks, latest);
+          toolTrace.push(previewExec.trace);
+          if (!previewExec.ok) return finish((previewExec.data as { error: string }).error);
+          const p = previewExec.data as PreviewPayload;
+          pendingConfirmation = {
+            confirmationId: p.confirmation_id,
+            secondConfirmationId: p.second_confirmation_id,
+            requiresSecondConfirmation: p.requires_second_confirmation,
+            total: p.total,
+            approvalStage: 0,
+            secondConfirmationAckRequired: false,
+          };
+          return finish(formatOrderPreview(p));
+        }
+      }
+    }
+
     // 9. Search filters extraction
     const wordQtyMatch = lower.match(/\b(one|two|three|four|five|\d{1,2})\s+(?:x\s+)?(?:paneer|chicken|veg|biryani|dosas?|idlis?|thalis?|noodles?|rice|pizza|rolls?)/);
     const wordQtyMap: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5 };

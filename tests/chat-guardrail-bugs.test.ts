@@ -449,3 +449,40 @@ test("Transcript bug 13: 'yes place' after budget-increase prompt updates cart &
     sim.stopAll();
   }
 });
+
+test("Transcript bug 14: multi-item fallback keeps Urban Junction 109 context and adds both Pani Puri Regular and 2x Pav Bhaji Large", async () => {
+  const { agent, commerce, makeUser, sim, db } = setup();
+  const user = makeUser({ budget: 500, city: "Bengaluru", diet: "veg" });
+  const urban = [...db.restaurants.values()].find((r) => r.name === "Urban Junction 109");
+  assert.ok(urban, "Urban Junction 109 must exist in Bengaluru catalogue");
+
+  const origGem = CONFIG.geminiApiKey;
+  const origOai = CONFIG.openaiApiKey;
+  (CONFIG as { geminiApiKey: string }).geminiApiKey = "";
+  (CONFIG as { openaiApiKey: string }).openaiApiKey = "";
+
+  try {
+    const res = await agent.run(user, [
+      { role: "user", content: "urban junction 109" },
+      { role: "assistant", content: "At Urban Junction 109, here are safe options: Pani Puri (Regular) ₹92, Pav Bhaji (Large) ₹92." },
+      { role: "user", content: "one panipuri regular and two pav bhaji large" },
+    ]);
+
+    const cart = commerce.viewCart(user).cart;
+    assert.equal(cart.restaurantName, "Urban Junction 109", `reply=${res.reply} trace=${JSON.stringify(res.toolTrace)}`);
+    assert.equal(cart.items.length, 2);
+    const pp = cart.items.find((i) => /pani puri \(regular\)/i.test(i.dishName));
+    const pb = cart.items.find((i) => /pav bhaji \(large\)/i.test(i.dishName));
+    assert.ok(pp, `expected Pani Puri (Regular) in cart, got ${JSON.stringify(cart.items)}`);
+    assert.equal(pp.quantity, 1);
+    assert.ok(pb, `expected Pav Bhaji (Large) in cart, got ${JSON.stringify(cart.items)}`);
+    assert.equal(pb.quantity, 2);
+    assert.ok(res.pendingConfirmation?.confirmationId);
+    assert.match(res.reply, /Pani Puri \(Regular\)/i);
+    assert.match(res.reply, /2x Pav Bhaji \(Large\)/i);
+  } finally {
+    (CONFIG as { geminiApiKey: string }).geminiApiKey = origGem;
+    (CONFIG as { openaiApiKey: string }).openaiApiKey = origOai;
+    sim.stopAll();
+  }
+});
