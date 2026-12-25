@@ -466,7 +466,8 @@ export class GenieAgent {
     latestUserMessage?: string,
     priorPreviewId?: string | null,
     turnKey?: string,
-    seenAddsInTurn?: Set<string>
+    seenAddsInTurn?: Set<string>,
+    budgetOverrideTurn = false
   ): { ok: boolean; data: unknown; trace: ToolTraceEntry } {
     const start = Date.now();
     let ok = true;
@@ -487,6 +488,7 @@ export class GenieAgent {
           // (when a prior presented preview exists OR the cart already has items awaiting confirmation).
           const hasCartItems = this.db.getOrCreateCart(user.id).items.length > 0;
           if (
+            !budgetOverrideTurn &&
             (priorPreviewId || hasCartItems) &&
             latestUserMessage !== undefined &&
             isUnambiguousApproval(latestUserMessage)
@@ -541,6 +543,7 @@ export class GenieAgent {
         case "set_cart_item_quantity": {
           const hasCartItems = this.db.getOrCreateCart(user.id).items.length > 0;
           if (
+            !budgetOverrideTurn &&
             (priorPreviewId || hasCartItems) &&
             latestUserMessage !== undefined &&
             isUnambiguousApproval(latestUserMessage)
@@ -566,7 +569,10 @@ export class GenieAgent {
           // change the delivery address. Always reuse the active presented preview so a
           // provider-supplied address change alone cannot swap MG Road for Electronic City.
           // Explicit user address changes have isApprovalTurn=false and create a fresh preview.
-          const isApprovalTurn = latestUserMessage !== undefined && isUnambiguousApproval(latestUserMessage);
+          const isApprovalTurn =
+            !budgetOverrideTurn &&
+            latestUserMessage !== undefined &&
+            isUnambiguousApproval(latestUserMessage);
           const rawAddr = args.delivery_address ? String(args.delivery_address).trim() : "";
           if (isApprovalTurn && priorPreviewId) {
             const existing = this.db.confirmations.get(priorPreviewId);
@@ -581,6 +587,15 @@ export class GenieAgent {
           break;
         }
         case "place_order": {
+          // Do NOT place a stale pre-override preview when the user just approved a budget
+          // increase / cart change (e.g. "yes place" after "increase budget to ₹966 for 10 plates").
+          if (budgetOverrideTurn) {
+            throw new CommerceError(
+              "Budget increase approved — update the cart first, show a fresh order preview with the new total, and wait for the user to confirm the new preview before calling place_order.",
+              400,
+              "CONFIRMATION_REQUIRED"
+            );
+          }
           // Code-enforced approval gate for ALL providers (Gemini, Groq, and fallback)
           if (latestUserMessage !== undefined && !isUnambiguousApproval(latestUserMessage)) {
             throw new CommerceError(
@@ -806,6 +821,7 @@ export class GenieAgent {
         priorPreviewId &&
         !placeAttemptedAlready &&
         !cartMutatedInTurn &&
+        !isBudgetOverrideApproval(latestText, prevAssistantMsg) &&
         isUnambiguousApproval(latestText)
       ) {
         const conf = this.db.confirmations.get(priorPreviewId);
@@ -864,7 +880,9 @@ export class GenieAgent {
       if (priorPreviewId) {
         const conf = this.db.confirmations.get(priorPreviewId);
         if (conf && !conf.used && conf.requiresSecondConfirmation) {
-          const isApproval = isUnambiguousApproval(latestText);
+          const isApproval =
+            !isBudgetOverrideApproval(latestText, prevAssistantMsg) &&
+            isUnambiguousApproval(latestText);
           if (conf.approvalStage < 1 && isApproval) {
             conf.approvalStage = 1;
             conf.firstApprovalTurnKey = turnKey;
@@ -1126,6 +1144,7 @@ export class GenieAgent {
       priorConfRecord &&
         !priorConfRecord.used &&
         priorConfRecord.requiresSecondConfirmation &&
+        !isBudgetOverrideApproval(latestText, prevAssistantMsg) &&
         isUnambiguousApproval(latestText)
     );
     const wrappedCallbacks: ToolCallbacks = {
@@ -1303,6 +1322,11 @@ export class GenieAgent {
       contents.push({ role: "model", parts });
       const responseParts: Array<Record<string, unknown>> = [];
       const latestUserMessage = history[history.length - 1]?.content ?? "";
+      const prevAssistantForRun =
+        history.length >= 2 && history[history.length - 2]?.role === "assistant"
+          ? history[history.length - 2].content
+          : "";
+      const isBudgetOverrideTurn = isBudgetOverrideApproval(latestUserMessage, prevAssistantForRun);
       for (const call of calls) {
         const exec = this.executeTool(
           user,
@@ -1312,7 +1336,8 @@ export class GenieAgent {
           latestUserMessage,
           priorPreviewId,
           turnKey,
-          seenAddsInTurn
+          seenAddsInTurn,
+          isBudgetOverrideTurn
         );
         toolTrace.push(exec.trace);
         if (call.name === "preview_order" && exec.ok) {
@@ -1438,6 +1463,11 @@ export class GenieAgent {
 
       messages.push(msg!);
       const latestUserMessage = history[history.length - 1]?.content ?? "";
+      const prevAssistantForRun =
+        history.length >= 2 && history[history.length - 2]?.role === "assistant"
+          ? history[history.length - 2].content
+          : "";
+      const isBudgetOverrideTurn = isBudgetOverrideApproval(latestUserMessage, prevAssistantForRun);
       for (const call of calls) {
         let parsedArgs: Record<string, unknown> = {};
         try {
@@ -1453,7 +1483,8 @@ export class GenieAgent {
           latestUserMessage,
           priorPreviewId,
           turnKey,
-          seenAddsInTurn
+          seenAddsInTurn,
+          isBudgetOverrideTurn
         );
         toolTrace.push(exec.trace);
         if (call.function.name === "preview_order" && exec.ok) {
@@ -1721,7 +1752,11 @@ export class GenieAgent {
       return finish("No problem — I haven't placed the order. Let me know if you'd like to change anything or clear your cart.");
     }
 
-    if (isUnambiguousApproval(latest)) {
+    const prevAssistantFallback =
+      history.length >= 2 && history[history.length - 2]?.role === "assistant"
+        ? history[history.length - 2].content
+        : "";
+    if (!isBudgetOverrideApproval(latest, prevAssistantFallback) && isUnambiguousApproval(latest)) {
       const turnKey = this.computeTurnKey(history);
       const latestConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
       if (!latestConf) {

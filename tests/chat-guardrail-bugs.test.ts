@@ -403,3 +403,49 @@ test("Transcript bug 12: 'yes' to ₹966 Pani Puri budget prompt caps override a
     sim.stopAll();
   }
 });
+
+test("Transcript bug 13: 'yes place' after budget-increase prompt updates cart & blocks placing stale preview", async () => {
+  const { agent, commerce, makeUser, sim, db } = setup();
+  const user = makeUser({ budget: 500 });
+  // Start with an active preview for 1x D0001 (₹389)
+  commerce.addToCart(user, { dish_id: "D0001", quantity: 1 });
+  const stalePreview = commerce.previewOrder(user);
+  db.confirmations.get(stalePreview.confirmation_id)!.presented = true;
+
+  const restore = mockGemini([
+    [
+      { functionCall: { name: "place_order", args: { confirmation_id: stalePreview.confirmation_id } } },
+      { functionCall: { name: "set_cart_item_quantity", args: { dish_id: "D0001", quantity: 2 } } },
+      { functionCall: { name: "preview_order", args: {} } },
+    ],
+    [{ text: "Updated to 2x Mysore Masala Dosa (₹720). Please confirm the new preview." }],
+  ]);
+
+  try {
+    const res = await agent.run(user, [
+      {
+        role: "assistant",
+        content:
+          "That exceeds your default ₹500 budget. Would you like to increase your budget to ₹720 and place the order for 2 plates?",
+      },
+      { role: "user", content: "yes place" },
+    ]);
+
+    const placeTrace = res.toolTrace.find((t) => t.tool === "place_order");
+    const qtyTrace = res.toolTrace.find((t) => t.tool === "set_cart_item_quantity");
+    const prevTrace = res.toolTrace.find((t) => t.tool === "preview_order");
+
+    assert.ok(placeTrace && !placeTrace.ok, "stale place_order must be blocked");
+    assert.match(placeTrace.resultSummary, /CONFIRMATION_REQUIRED/);
+    assert.ok(qtyTrace && qtyTrace.ok, `expected qty edit to succeed, got: ${qtyTrace?.resultSummary}`);
+    assert.ok(prevTrace && prevTrace.ok);
+    assert.equal(commerce.listOrders(user).orders.length, 0);
+    assert.equal(commerce.viewCart(user).cart.items[0].quantity, 2);
+    assert.ok(res.pendingConfirmation?.confirmationId);
+    assert.notEqual(res.pendingConfirmation.confirmationId, stalePreview.confirmation_id);
+    assert.equal(user.budget, 500);
+  } finally {
+    restore();
+    sim.stopAll();
+  }
+});
