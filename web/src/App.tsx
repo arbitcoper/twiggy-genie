@@ -232,6 +232,53 @@ export default function App() {
   const [cart, setCart] = useState<Cart | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
   const [trackedChatOrders, setTrackedChatOrders] = useState<TrackedChatOrder[]>([]);
+
+  // WT-10: Persist chat history & tracked-order cards per signed-in user across refresh,
+  // stripping pendingConfirmation so stale checkout buttons never reappear as actionable.
+  const loadedChatForUserRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!user?.id) {
+      loadedChatForUserRef.current = null;
+      return;
+    }
+    try {
+      const savedMsgs = localStorage.getItem(`twiggy_genie_chat_${user.id}`);
+      if (savedMsgs) {
+        const parsed = JSON.parse(savedMsgs) as ChatMsg[];
+        if (Array.isArray(parsed)) {
+          setMessages(parsed.map((m) => ({ ...m, pendingConfirmation: null })));
+        }
+      }
+      const savedTracked = localStorage.getItem(`twiggy_genie_tracked_${user.id}`);
+      if (savedTracked) {
+        const parsed = JSON.parse(savedTracked) as TrackedChatOrder[];
+        if (Array.isArray(parsed)) setTrackedChatOrders(parsed);
+      }
+    } catch {
+      // Ignore corrupt storage entries safely
+    } finally {
+      loadedChatForUserRef.current = user.id;
+    }
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!user?.id || loadedChatForUserRef.current !== user.id) return;
+    try {
+      const sanitized = messages.map((m) => ({ ...m, pendingConfirmation: null }));
+      localStorage.setItem(`twiggy_genie_chat_${user.id}`, JSON.stringify(sanitized.slice(-60)));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [user?.id, messages]);
+
+  useEffect(() => {
+    if (!user?.id || loadedChatForUserRef.current !== user.id) return;
+    try {
+      localStorage.setItem(`twiggy_genie_tracked_${user.id}`, JSON.stringify(trackedChatOrders.slice(-30)));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [user?.id, trackedChatOrders]);
   const [sideTab, setSideTab] = useState<"cart" | "orders">("cart");
   const [profileOpen, setProfileOpen] = useState(false);
   const [secondConfirmedIds, setSecondConfirmedIds] = useState<Record<string, boolean>>({});
