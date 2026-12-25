@@ -445,3 +445,148 @@ test("SSE stream: timeout after commit, blocked misleading reply, and normal non
     await close();
   }
 });
+
+test("SSE stream: high-value first approval suppresses provider ₹999 on preview_order-only and blocked place_order paths", async () => {
+  const { baseUrl, close } = await startServer();
+  const origGem = CONFIG.geminiApiKey;
+  const origOai = CONFIG.openaiApiKey;
+  const origFetch = globalThis.fetch;
+
+  try {
+    for (const toolMode of ["preview_order_only", "blocked_place_order"] as const) {
+      const headers = await createProfile(baseUrl, 5000);
+      await fetch(`${baseUrl}/api/cart/items`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ dish_id: "D0001", quantity: 7 }),
+      });
+      const prev = (await (
+        await fetch(`${baseUrl}/api/orders/preview`, { method: "POST", headers, body: "{}" })
+      ).json()) as { confirmation_id: string; second_confirmation_id: string; total: number };
+      assert.equal(prev.total, 2521);
+
+      let step = 0;
+      (CONFIG as { geminiApiKey: string }).geminiApiKey = "mock-gem";
+      (CONFIG as { openaiApiKey: string }).openaiApiKey = "";
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = typeof url === "string" ? url : url.toString();
+        if (!u.includes("generativelanguage.googleapis.com")) return origFetch(url, init);
+        step++;
+        if (step % 2 === 1) {
+          const fc =
+            toolMode === "preview_order_only"
+              ? { name: "preview_order", args: {} }
+              : {
+                  name: "place_order",
+                  args: {
+                    confirmation_id: prev.confirmation_id,
+                    second_confirmation_id: prev.second_confirmation_id,
+                  },
+                };
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { role: "model", parts: [{ functionCall: fc }] } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  role: "model",
+                  parts: [{ text: "Payable total: ₹999. Please confirm again before I place the order." }],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }) as typeof globalThis.fetch;
+
+      const getOrders = async () =>
+        ((await (await fetch(`${baseUrl}/api/orders`, { headers })).json()) as {
+          orders: Array<{ orderId: string; total: number }>;
+        }).orders;
+
+      // 1. First approval -> canonical ₹2,521 prompt only, NO ₹999, NO receipt, 0 orders
+      const r1 = await postChatSse(baseUrl, headers, [
+        { role: "assistant", content: `Preview ₹2,521 (${prev.confirmation_id})` },
+        { role: "user", content: "haa" },
+      ]);
+      assert.equal(r1.streamedText.trim(), r1.done.reply.trim(), toolMode);
+      assert.match(r1.done.reply, /2,521/, toolMode);
+      assert.match(r1.done.reply, /second/i, toolMode);
+      assert.equal(r1.streamedText.includes("999"), false, toolMode);
+      assert.equal(r1.done.reply.includes("999"), false, toolMode);
+      assert.equal(/Order placed!/i.test(r1.done.reply), false, toolMode);
+      assert.equal((await getOrders()).length, 0, toolMode);
+
+      // Mocked speech reads exact ₹2,521 prompt once (no ₹999)
+      const { speech, spoken } = createMockSpeech();
+      assert.equal(speech.speakTurn(`hv1_${toolMode}`, r1.done.reply), true);
+      assert.equal(speech.speakTurn(`hv1_${toolMode}`, r1.done.reply), false);
+      assert.equal(spoken.length, 1);
+      assert.match(spoken[0].text, /2,521/);
+      assert.equal(spoken[0].text.includes("999"), false);
+
+      // 2. Unacknowledged second approval -> 0 orders, NO ₹999
+      const rUnack = await postChatSse(baseUrl, headers, [
+        { role: "assistant", content: `Preview ₹2,521 (${prev.confirmation_id})` },
+        { role: "user", content: "haa" },
+        { role: "assistant", content: r1.done.reply },
+        { role: "user", content: "haan" },
+      ]);
+      assert.equal(rUnack.streamedText.trim(), rUnack.done.reply.trim(), `${toolMode} unack`);
+      assert.equal(rUnack.streamedText.includes("999"), false, `${toolMode} unack`);
+      assert.equal((await getOrders()).length, 0, `${toolMode} unack`);
+
+      // Acknowledge prompt
+      const ackRes = await fetch(`${baseUrl}/api/orders/confirmations/${prev.confirmation_id}/ack`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ approval_stage: 1 }),
+      });
+      assert.equal(ackRes.status, 200);
+
+      // 3. Replay original first approval after ack -> 0 orders, NO ₹999
+      const rReplay = await postChatSse(baseUrl, headers, [
+        { role: "assistant", content: `Preview ₹2,521 (${prev.confirmation_id})` },
+        { role: "user", content: "haa" },
+      ]);
+      assert.equal(rReplay.streamedText.trim(), rReplay.done.reply.trim(), `${toolMode} replay`);
+      assert.equal(rReplay.streamedText.includes("999"), false, `${toolMode} replay`);
+      assert.equal((await getOrders()).length, 0, `${toolMode} replay`);
+
+      // 4. Separate valid second approval -> 1 order, exact ₹2,521 receipt streamed once
+      const r2 = await postChatSse(baseUrl, headers, [
+        { role: "assistant", content: `Preview ₹2,521 (${prev.confirmation_id})` },
+        { role: "user", content: "haa" },
+        { role: "assistant", content: r1.done.reply },
+        { role: "user", content: "haan" },
+      ]);
+      const orders = await getOrders();
+      assert.equal(orders.length, 1, toolMode);
+      assert.equal(orders[0].total, 2521, toolMode);
+      assert.equal(r2.streamedText.includes("999"), false, toolMode);
+      assert.ok(r2.streamedText.includes(orders[0].orderId), toolMode);
+      assert.ok(r2.streamedText.includes("₹2521"), toolMode);
+      assert.equal(r2.streamedText.split(orders[0].orderId).length - 1, 1, toolMode);
+
+      // 5. Retry creates no duplicate
+      await postChatSse(baseUrl, headers, [
+        { role: "assistant", content: `Preview ₹2,521 (${prev.confirmation_id})` },
+        { role: "user", content: "haa" },
+        { role: "assistant", content: r1.done.reply },
+        { role: "user", content: "haan" },
+      ]);
+      assert.equal((await getOrders()).length, 1, `${toolMode} retry`);
+    }
+  } finally {
+    (CONFIG as { geminiApiKey: string }).geminiApiKey = origGem;
+    (CONFIG as { openaiApiKey: string }).openaiApiKey = origOai;
+    globalThis.fetch = origFetch;
+    await close();
+  }
+});

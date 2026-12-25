@@ -792,15 +792,13 @@ export class GenieAgent {
             conf.secondPromptPresented = false;
           }
           if (conf.approvalStage >= 1) {
-            if (!hasVisibleSecondConfirmPrompt(res.reply, conf.total)) {
-              const addendum = `\n\n⚠️ **Second confirmation required:** This high-value order is **₹${conf.total.toLocaleString("en-IN")}** (above ₹${CONFIG.highValueThreshold.toLocaleString("en-IN")}). Please confirm a second time to place the order.`;
-              res.reply = (res.reply.trim() + addendum).trim();
-              if (!placeFailedInTurn && res.provider !== "local-deterministic") {
-                callbacks?.onToken?.(addendum);
-              }
-            }
-            if (placeFailedInTurn && !receiptStreamed && res.provider !== "local-deterministic") {
-              this.emitReplyChunked(res.reply, callbacks);
+            // Always build the second-confirmation prompt directly from the stored confirmation
+            // amount so provider prose (e.g. a hallucinated ₹999 total) never leaks into SSE
+            // token events or done.reply, including preview_order-only turns.
+            const prompt = `⚠️ **Second confirmation required:** This high-value order is **₹${conf.total.toLocaleString("en-IN")}** (above ₹${CONFIG.highValueThreshold.toLocaleString("en-IN")}). Please confirm a second time to place the order.`;
+            res.reply = prompt;
+            if (!receiptStreamed && res.provider !== "local-deterministic") {
+              this.emitReplyChunked(prompt, callbacks);
               receiptStreamed = true;
             }
             res.pendingConfirmation = {
@@ -860,11 +858,19 @@ export class GenieAgent {
     let placedOrder: Order | undefined;
     let placeFailedInTurn = false;
     let receiptStreamed = false;
+    const priorConfRecord = priorPreviewId ? this.db.confirmations.get(priorPreviewId) : undefined;
+    const isHighValueApprovalTurn = Boolean(
+      priorConfRecord &&
+        !priorConfRecord.used &&
+        priorConfRecord.requiresSecondConfirmation &&
+        isUnambiguousApproval(latestText)
+    );
     const wrappedCallbacks: ToolCallbacks = {
       onToken: (chunk) => {
-        // Suppress raw provider prose after place_order succeeds or fails so wrong totals
-        // (e.g. ₹999) or fake "order placed" claims never leak into SSE token events.
-        if (placedOrder || placeFailedInTurn) return;
+        // Suppress raw provider prose after place_order succeeds/fails OR on high-value
+        // approval turns so wrong totals (e.g. ₹999) or fake "order placed" claims never
+        // leak into SSE token events, including preview_order-only turns.
+        if (placedOrder || placeFailedInTurn || isHighValueApprovalTurn) return;
         callbacks?.onToken?.(chunk);
       },
       signal: callbacks?.signal,
