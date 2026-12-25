@@ -1445,10 +1445,8 @@ export class GenieAgent {
       );
       toolTrace.push(placeExec.trace);
       if (!placeExec.ok) return finish((placeExec.data as { error: string }).error);
-      const order = (placeExec.data as { order: { orderId: string; estimatedEtaMinutes: number; deliveryAddress: string } }).order;
-      return finish(
-        `Order **${order.orderId}** placed for **${order.deliveryAddress}**! Estimated delivery in **~${order.estimatedEtaMinutes} min**.`
-      );
+      const order = (placeExec.data as { order: Order }).order;
+      return finish(formatPlacedOrder(order));
     }
 
     // 4. Read current cart and check if newly added exclusions conflict with existing cart items
