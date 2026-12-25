@@ -379,3 +379,74 @@ test("Provider calling only view_cart on address edit cannot leak Electronic Cit
     await close();
   }
 });
+
+test("Combined address edit + ETA runs deterministically even when Gemini is configured", async () => {
+  const { baseUrl, close } = await startServer();
+  const origGem = CONFIG.geminiApiKey;
+  const origOai = CONFIG.openaiApiKey;
+  const origFetch = globalThis.fetch;
+
+  try {
+    const headers = await createProfile(baseUrl, 5000);
+    await fetch(`${baseUrl}/api/cart/items`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ dish_id: "D0001", quantity: 7 }),
+    });
+    const mgPrev = (await (
+      await fetch(`${baseUrl}/api/orders/preview`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ delivery_address: "MG Road, Bengaluru" }),
+      })
+    ).json()) as { confirmation_id: string };
+    store.confirmations.get(mgPrev.confirmation_id)!.presented = true;
+    store.confirmations.get(mgPrev.confirmation_id)!.approvalStage = 1;
+    store.confirmations.get(mgPrev.confirmation_id)!.secondPromptPresented = true;
+
+    let llmCalls = 0;
+    (CONFIG as { geminiApiKey: string }).geminiApiKey = "mock-gem";
+    (CONFIG as { openaiApiKey: string }).openaiApiKey = "";
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = typeof url === "string" ? url : url.toString();
+      if (u.includes("generativelanguage.googleapis.com")) {
+        llmCalls++;
+        throw new Error("LLM should not be called for deterministic combined address+ETA");
+      }
+      return origFetch(url, init);
+    }) as typeof globalThis.fetch;
+
+    const r = await postChatSse(baseUrl, headers, [
+      {
+        role: "user",
+        content: "Change the delivery address to Electronic City, Bengaluru and tell me the delivery ETA?",
+      },
+    ]);
+    assert.equal(llmCalls, 0);
+    assert.equal(r.done.provider, "local-action");
+    assert.equal(r.streamedText.trim(), r.done.reply.trim());
+    assert.match(r.done.reply, /Electronic City, Bengaluru/);
+    assert.match(r.done.reply, /70\s*min/i);
+    assert.match(r.done.reply, /2,521/);
+    const ecCid = r.done.pendingConfirmation!.confirmationId;
+    assert.notEqual(ecCid, mgPrev.confirmation_id);
+    assert.equal(store.confirmations.get(ecCid)!.deliveryAddress, "Electronic City, Bengaluru");
+    assert.equal(store.confirmations.get(ecCid)!.estimatedEtaMinutes, 70);
+    assert.equal(store.confirmations.get(ecCid)!.approvalStage, 0);
+    assert.equal(store.confirmations.get(ecCid)!.secondPromptPresented, false);
+
+    // One-off override must NOT mutate the saved profile address
+    const profile = ((await (await fetch(`${baseUrl}/api/auth/me`, { headers })).json()) as {
+      user: { address: string };
+    }).user;
+    assert.equal(profile.address, "MG Road, Bengaluru");
+
+    const orders = ((await (await fetch(`${baseUrl}/api/orders`, { headers })).json()) as { orders: unknown[] }).orders;
+    assert.equal(orders.length, 0);
+  } finally {
+    (CONFIG as { geminiApiKey: string }).geminiApiKey = origGem;
+    (CONFIG as { openaiApiKey: string }).openaiApiKey = origOai;
+    globalThis.fetch = origFetch;
+    await close();
+  }
+});

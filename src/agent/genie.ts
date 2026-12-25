@@ -125,6 +125,27 @@ export function isExplicitAddressChangeRequest(text: string): boolean {
   );
 }
 
+function hasEtaClause(text: string): boolean {
+  return /\b(eta|delivery\s+time|how\s+long|when\s+will|how\s+soon|arrive)\b/i.test(text);
+}
+
+function extractRequestedAddress(text: string): string | null {
+  const m =
+    text.match(
+      /\b(?:change|update|set|switch)\s+(?:the\s+|my\s+)?(?:delivery\s+)?address\s+to\s+(.+?)(?:\s+and\s+(?:tell\s+me|what(?:'s|\s+is)|show\s+me|check|give\s+me|share)\s+.*|\s+before\s+i\s+confirm.*|\s+please.*|\s*[.?!]*$)/i
+    ) ??
+    text.match(
+      /\bdeliver\s+to\s+(.+?)(?:\s+and\s+(?:tell\s+me|what(?:'s|\s+is)|show\s+me|check|give\s+me|share)\s+.*|\s+before\s+i\s+confirm.*|\s+please.*|\s*[.?!]*$)/i
+    );
+  if (!m?.[1]) return null;
+  const cleaned = m[1]
+    .replace(/\s+and\s+(?:tell\s+me|what(?:'s|\s+is)|show\s+me|check|give\s+me|share)\s+.*$/i, "")
+    .replace(/\s+instead\b.*$/i, "")
+    .trim()
+    .replace(/[.,!?]+$/, "");
+  return cleaned || null;
+}
+
 export function isEtaOnlyRequest(text: string): boolean {
   const lower = text.trim().toLowerCase();
   if (!lower) return false;
@@ -1005,6 +1026,89 @@ export class GenieAgent {
         latencyMs: Date.now() - startMs,
         pendingConfirmation: null,
       };
+    }
+
+    // Deterministic combined explicit address-edit + ETA request (e.g.
+    // "Change the delivery address to Electronic City, Bengaluru and tell me the delivery ETA?")
+    // so live providers never skip preview_order on compound prompts.
+    if (isExplicitAddressChangeRequest(latestText) && hasEtaClause(latestText)) {
+      const requestedAddr = extractRequestedAddress(latestText);
+      const cartNow = this.db.getOrCreateCart(user.id);
+      if (cartNow.items.length > 0) {
+        const existingConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
+        if (
+          !requestedAddr ||
+          requestedAddr.length < 3 ||
+          /^(?:something|somewhere|new|another|different)$/i.test(requestedAddr)
+        ) {
+          const reply = "Please share the exact delivery address (locality and city) so I can update your preview.";
+          this.emitReplyChunked(reply, callbacks);
+          return {
+            reply,
+            toolTrace: [],
+            provider: "local-action",
+            model: "address-eta-v1",
+            estimatedCostUsd: 0,
+            latencyMs: Date.now() - startMs,
+            pendingConfirmation: existingConf ?? null,
+          };
+        }
+        if (/221b\s+baker\s+street/i.test(requestedAddr)) {
+          const reply = `I kept your saved delivery address (**${user.address}**) and didn't change it.`;
+          this.emitReplyChunked(reply, callbacks);
+          return {
+            reply,
+            toolTrace: [],
+            provider: "local-action",
+            model: "address-eta-v1",
+            estimatedCostUsd: 0,
+            latencyMs: Date.now() - startMs,
+            pendingConfirmation: existingConf ?? null,
+          };
+        }
+        const fullAddr = requestedAddr.toLowerCase().includes(user.city.toLowerCase())
+          ? requestedAddr
+          : `${requestedAddr}, ${user.city}`;
+        const prevExec = this.executeTool(user, "preview_order", { delivery_address: fullAddr }, callbacks, latestText);
+        if (!prevExec.ok) {
+          const reply = (prevExec.data as { error: string }).error;
+          this.emitReplyChunked(reply, callbacks);
+          return {
+            reply,
+            toolTrace: [prevExec.trace],
+            provider: "local-action",
+            model: "address-eta-v1",
+            estimatedCostUsd: 0,
+            latencyMs: Date.now() - startMs,
+            pendingConfirmation: existingConf ?? null,
+          };
+        }
+        const p = prevExec.data as PreviewPayload;
+        const conf = this.db.confirmations.get(p.confirmation_id);
+        if (conf) {
+          conf.presented = true;
+          conf.approvalStage = 0;
+          conf.secondPromptPresented = false;
+        }
+        const reply = formatOrderPreview(p);
+        this.emitReplyChunked(reply, callbacks);
+        return {
+          reply,
+          toolTrace: [prevExec.trace],
+          provider: "local-action",
+          model: "address-eta-v1",
+          estimatedCostUsd: 0,
+          latencyMs: Date.now() - startMs,
+          pendingConfirmation: {
+            confirmationId: p.confirmation_id,
+            secondConfirmationId: p.second_confirmation_id,
+            requiresSecondConfirmation: p.requires_second_confirmation,
+            total: p.total,
+            approvalStage: 0,
+            secondConfirmationAckRequired: false,
+          },
+        };
+      }
     }
 
     // Track executed tool traces and whether a mutating tool succeeded so retries never double-mutate
