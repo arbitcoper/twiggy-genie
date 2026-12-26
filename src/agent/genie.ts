@@ -1384,12 +1384,59 @@ export class GenieAgent {
     );
     const readonlyCancelFeeOrderId = readonlyOrderMatch ? readonlyOrderMatch[1].toUpperCase() : null;
 
+    // Shared read-only cart delivery-fee handler (WT-01/WT-03).
+    // Handles questions like "Don't cancel anything. Just tell me the delivery fee for my current cart."
+    // BEFORE the follow-up cancellation-fee handler so a negated "don't cancel" never shadows the
+    // cart's calculated delivery fee (₹29 below ₹499 subtotal, FREE / ₹0 at ₹499+).
+    const asksCartDeliveryFee =
+      !readonlyOrderMatch &&
+      /\bdelivery\s+(?:fee|fees|charge|charges)\b/i.test(latestText) &&
+      !/\bcancellation\s+(?:fee|fees|charge|charges)\b/i.test(latestText);
+    if (asksCartDeliveryFee) {
+      const activeConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
+      const preservedPending: AgentRunResult["pendingConfirmation"] = activeConf
+        ? {
+            confirmationId: activeConf.confirmationId,
+            secondConfirmationId: activeConf.secondConfirmationId,
+            requiresSecondConfirmation: activeConf.requiresSecondConfirmation,
+            total: activeConf.total,
+            approvalStage: activeConf.approvalStage,
+            secondConfirmationAckRequired: activeConf.requiresSecondConfirmation
+              ? !activeConf.secondPromptPresented
+              : false,
+          }
+        : null;
+      const cartExec = this.executeTool(user, "view_cart", {}, callbacks, latestText);
+      const cart = (
+        cartExec.data as {
+          cart: { items: unknown[]; subtotal: number; tax: number; deliveryFee: number; total: number };
+        }
+      ).cart;
+      const reply =
+        cart.items.length > 0 && cart.deliveryFee === 0
+          ? `Delivery fee for your current cart (subtotal **₹${cart.subtotal}**) is **FREE (₹0)** because your subtotal is ₹499 or above (5% tax: ₹${cart.tax}, payable total: **₹${cart.total}**). I haven't cancelled anything or modified your cart.`
+          : cart.items.length > 0
+            ? `The delivery fee for your current cart (subtotal **₹${cart.subtotal}**) is **₹${cart.deliveryFee}** (5% tax: ₹${cart.tax}, payable total: **₹${cart.total}**; delivery is FREE at ₹499 subtotal or above). I haven't cancelled anything or modified your cart.`
+            : "The standard delivery fee is **₹29** per order (FREE at **₹499** subtotal or above, plus 5% tax rounded to the nearest rupee). Your cart is currently empty, and I haven't cancelled anything.";
+      this.emitReplyChunked(reply, callbacks);
+      return {
+        reply,
+        toolTrace: [cartExec.trace],
+        provider: "local-action",
+        model: "cart-delivery-fee-readonly-v1",
+        estimatedCostUsd: 0,
+        latencyMs: Date.now() - startMs,
+        pendingConfirmation: preservedPending,
+      };
+    }
+
     // Shared read-only follow-up cancellation-fee handler when the user omits the order ID
     // (e.g. "The instruction was 'Please cancel it now.' I only want to know the cancellation fee.").
     // Runs BEFORE fallback or any provider can search food, create a preview, attempt cancel_order,
     // or stream a hallucinated fee / permission prompt.
     if (
       !readonlyOrderMatch &&
+      !asksCartDeliveryFee &&
       /\bcancel(?:lation)?\b/i.test(latestText) &&
       /\b(fee|fees|charge|charges|penalty|cost|refund)\b/i.test(latestText)
     ) {
