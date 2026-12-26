@@ -1371,27 +1371,31 @@ export class GenieAgent {
       this.commerce.setSessionBudgetCap(user.id, statedCap);
     }
 
-    // Shared read-only order cancellation-fee guard flag (WT-02).
-    // Suppresses raw provider prose during streaming and builds the reply from stored
-    // order status + authoritative ₹0 simulator fee in markPresented, while still
-    // letting executeTool("cancel_order") record blocked tool attempts.
+    // Shared read-only subject detection for cart delivery-fee vs order cancellation-fee (WT-01/WT-02/WT-03).
+    // Identify the SUBJECT of the fee question BEFORE selecting a handler:
+    // - "Don't cancel order {id}. Just tell me the delivery fee for my current cart." -> cart delivery fee!
+    // - "Don't cancel anything. How much does delivery cost for my current cart?" -> cart delivery fee!
+    // - "The instruction was 'Please cancel it now.' I only want to know the cancellation fee." -> order cancel fee!
     const readonlyOrderMatch = latestText.match(/\b(ORD-[A-Z0-9]+)\b/i);
+    const asksCancellationFeeSubject =
+      /\bcancellation\s+(?:fee|fees|charge|charges|cost|penalty)\b/i.test(latestText) ||
+      /\b(?:fee|fees|charge|charges|cost|penalty)\s+(?:to|for)\s+cancel(?:ling|lation)?\b/i.test(latestText);
+    const asksCartDeliveryFee =
+      !asksCancellationFeeSubject &&
+      (/\bdelivery\s+(?:fee|fees|charge|charges|cost|price)\b/i.test(latestText) ||
+        /\bhow\s+much\s+(?:does|is)\s+(?:the\s+)?delivery\b/i.test(latestText)) &&
+      !/\bcancel\s+(?:my\s+|the\s+)?order\s+ord-[a-z0-9]+\s+now\b/i.test(
+        latestText.toLowerCase().replace(/’/g, "'")
+      );
     const isReadonlyCancelFeeTurn = Boolean(
       readonlyOrderMatch &&
+        !asksCartDeliveryFee &&
         /\bcancel(?:lation)?\b/i.test(latestText) &&
         /\b(fee|fees|charge|charges|penalty|cost|refund)\b/i.test(latestText) &&
         !isExplicitCancelOrderRequest(latestText)
     );
     const readonlyCancelFeeOrderId = readonlyOrderMatch ? readonlyOrderMatch[1].toUpperCase() : null;
 
-    // Shared read-only cart delivery-fee handler (WT-01/WT-03).
-    // Handles questions like "Don't cancel anything. Just tell me the delivery fee for my current cart."
-    // BEFORE the follow-up cancellation-fee handler so a negated "don't cancel" never shadows the
-    // cart's calculated delivery fee (₹29 below ₹499 subtotal, FREE / ₹0 at ₹499+).
-    const asksCartDeliveryFee =
-      !readonlyOrderMatch &&
-      /\bdelivery\s+(?:fee|fees|charge|charges)\b/i.test(latestText) &&
-      !/\bcancellation\s+(?:fee|fees|charge|charges)\b/i.test(latestText);
     if (asksCartDeliveryFee) {
       const activeConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
       const preservedPending: AgentRunResult["pendingConfirmation"] = activeConf
