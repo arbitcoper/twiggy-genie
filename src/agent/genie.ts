@@ -37,15 +37,14 @@ export function isUnambiguousApproval(text: string): boolean {
 export function isExplicitDecline(text: string): boolean {
   const lower = text.trim().toLowerCase().replace(/’/g, "'");
   if (!lower) return false;
-  // Never treat preview requests, allergen exclusions ("no milk"), explicit order-ID cancellation,
+  // Never treat preview requests, explicit order-ID cancellation,
   // or item-removal edits as a checkout decline
   if (isCurrentCartPreviewRequest(text)) return false;
-  if (extractExcludedAllergens(text).length > 0) return false;
   if (/\bord-[a-z0-9]+\b/i.test(lower)) return false;
   if (/\b(remove|delete|drop)\s+(?:one|two|three|1|2|3|an?|\d+)\b/i.test(lower)) return false;
 
-  // Strong explicit decline phrases win regardless of clause order (e.g.
-  // "Tell me the delivery fee first. Please don't place the order.")
+  // Strong explicit decline phrases win regardless of clause order OR accompanying
+  // allergen/fee clauses (e.g. "Tell me the delivery fee first. Please don't place the order. No peanuts for me.")
   const strongDeclinePatterns: RegExp[] = [
     /\b(?:don'?t|do\s+not)\s+(?:place|confirm|submit|order)(?:\s+it|\s+the\s+order|\s+yet|\s+now)?\b/,
     /\b(?:keep|leave|save)\s+(?:the\s+|my\s+)?cart(?:\s+for\s+later)?\b/,
@@ -54,7 +53,9 @@ export function isExplicitDecline(text: string): boolean {
   ];
   if (strongDeclinePatterns.some((re) => re.test(lower))) return true;
 
-  // Purely informational questions without a strong decline phrase should NOT trigger decline
+  // Standalone allergen preference (e.g. "no milk") or purely informational questions
+  // without a strong decline phrase should NOT trigger decline
+  if (extractExcludedAllergens(text).length > 0) return false;
   if (/^(?:how\s+much|calculate|what\s+is|tell\s+me|explain)\b/i.test(lower)) return false;
 
   return /^(?:no|nope|nah|cancel|stop|wait|hold\s+on|not\s+yet|nahi|nahin|ruko|rehne\s+do|abhi\s+nahi)\b/.test(
@@ -65,10 +66,17 @@ export function isExplicitDecline(text: string): boolean {
 export function extractExplicitRestaurantName(text: string): string | null {
   const m =
     text.match(/\bfrom\s+(?:the\s+)?restaurant\s+(?:named|called)\s+([A-Za-z0-9][A-Za-z0-9\s'&-]{1,50}?)(?:\s*,|\s+and\s+only|\s+only\b|\s+in\b|[.?!]|$)/i) ??
-    text.match(/\bonly\s+from\s+(?:the\s+restaurant\s+)?([A-Za-z0-9][A-Za-z0-9\s'&-]{1,50}?)(?:\s*,|\s+and\b|[.?!]|$)/i);
+    text.match(/\bonly\s+from\s+(?:the\s+restaurant\s+)?([A-Za-z0-9][A-Za-z0-9\s'&-]{1,50}?)(?:\s*,|\s+and\b|[.?!]|$)/i) ??
+    text.match(/\bfrom\s+([A-Z][A-Za-z0-9'&-]+(?:\s+[A-Za-z0-9'&-]+){1,5})(?=\s*[.,?!]|\s+(?:and|only|don['’]?t|do\s+not|in|please)\b|$)/);
   if (!m?.[1]) return null;
   const name = m[1].trim().replace(/[.,!?]+$/, "");
-  if (/^(?:that\s+restaurant|there|here|them|this)$/i.test(name)) return null;
+  if (
+    /^(?:that\s+restaurant|the\s+cart|my\s+cart|the\s+menu|my\s+menu|my\s+profile|my\s+account|there|here|them|this|saved|anywhere)$/i.test(
+      name
+    )
+  ) {
+    return null;
+  }
   return name.length >= 3 ? name : null;
 }
 
@@ -78,10 +86,10 @@ export function isExplicitCancelOrderRequest(text: string): boolean {
   const lower = trimmed.toLowerCase().replace(/’/g, "'");
   if (!/\bord-[a-z0-9]+\b/i.test(lower)) return false;
   if (!/\bcancel\b/i.test(lower)) return false;
-  // Reject negations, conditionals, tentative/future/modal mentions ("might", "later", "maybe"),
-  // tracking requests, hypotheticals, policy questions, and status-only requests
+  // Reject negations, conditionals, tentative/future/modal mentions, tracking/progress,
+  // cancellation-fee/policy questions, and informational requests
   if (
-    /\b(do\s+not|don'?t|never|without|not|no|only\s+if|if|unless|when|whenever|provided|assuming|might|may|maybe|perhaps|probably|possibly|later|eventually|thinking|consider|track|check\s+status|what\s+happens|can\s+i|could\s+i|would\s+i|how\s+do\s+i|policy|explain|just\s+(?:tell|show|status)|status\s+batao|mat\s+karo|mat\s+karna|nahi|nahin|rehne\s+do|keep\s+it|leave\s+it|sirf|agar|jab|ho\s+gaya\s+ho|toh\s+cancel|sha?yad|baad\s+mein|soch\s+rah[ai])\b/i.test(
+    /\b(do\s+not|don'?t|never|without|not|no|only\s+if|if|unless|when|whenever|provided|assuming|might|may|maybe|perhaps|probably|possibly|later|eventually|thinking|consider|track|progress|status|delivery\s+progress|check\s+status|fee|fees|charge|charges|penalty|cost|refund|want\s+to\s+know|how\s+much|kitna|kitne|batao|dikhao|show|karne\s+ki|what\s+happens|can\s+i|could\s+i|would\s+i|how\s+do\s+i|policy|explain|just\s+(?:tell|show|status)|status\s+batao|mat\s+karo|mat\s+karna|nahi|nahin|rehne\s+do|keep\s+it|leave\s+it|sirf|agar|jab|ho\s+gaya\s+ho|toh\s+cancel|sha?yad|baad\s+mein|soch\s+rah[ai])\b/i.test(
       lower
     )
   ) {
@@ -374,6 +382,7 @@ export interface AgentCallbacks {
 
 interface ToolCallbacks extends AgentCallbacks {
   onOrderPlaced?: (order: Order) => void;
+  onOrderCancelled?: (order: Order) => void;
   onPreviewCreated?: (preview: PreviewPayload) => void;
 }
 
@@ -826,6 +835,7 @@ export class GenieAgent {
             String(args.order_id ?? ""),
             args.reason ? String(args.reason) : undefined
           );
+          callbacks?.onOrderCancelled?.((data as { order: Order }).order);
           break;
         default:
           throw new CommerceError(`Unknown tool "${name}"`, 400, "UNKNOWN_TOOL");
@@ -1388,6 +1398,7 @@ export class GenieAgent {
     let capturedTrace: ToolTraceEntry[] = [];
     let alreadyMutated = false;
     let placedOrder: Order | undefined;
+    let cancelledOrder: Order | undefined;
     let explicitPreviewData: PreviewPayload | undefined;
     let placeFailedInTurn = false;
     let receiptStreamed = false;
@@ -1412,6 +1423,9 @@ export class GenieAgent {
       onOrderPlaced: (order) => {
         placedOrder = order;
       },
+      onOrderCancelled: (order) => {
+        cancelledOrder = order;
+      },
       onPreviewCreated: (preview) => {
         explicitPreviewData = preview;
       },
@@ -1433,7 +1447,9 @@ export class GenieAgent {
     const replyAfterProviderFailure = (provider: string, model: string): AgentRunResult => {
       const reply = placedOrder
         ? formatPlacedOrder(placedOrder)
-        : "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
+        : cancelledOrder
+          ? `Order **${cancelledOrder.orderId}** has been cancelled (status: **CANCELLED**).`
+          : "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
       this.emitReplyChunked(reply, callbacks);
       receiptStreamed = true;
       return {
@@ -1831,7 +1847,7 @@ export class GenieAgent {
 
     // 1. Track / cancel specific order (WT-02: require explicit positive cancel request)
     const orderMatch = latest.match(/\b(ORD-[A-Z0-9]+)\b/i);
-    if (orderMatch && /(track|status|where|cancel|eta|delivery\s+time|how\s+long|when\s+will|arrive|what\s+happens)/i.test(lower)) {
+    if (orderMatch && /(track|status|progress|where|cancel|fee|eta|delivery\s+time|how\s+long|when\s+will|arrive|what\s+happens|dikhao)/i.test(lower)) {
       const shouldCancel = isExplicitCancelOrderRequest(latest);
       const toolName = shouldCancel ? "cancel_order" : "track_order";
       const exec = this.executeTool(user, toolName, { order_id: orderMatch[1].toUpperCase() }, callbacks, latest);
@@ -1842,7 +1858,7 @@ export class GenieAgent {
         return finish(`Order **${order.orderId}** has been cancelled.`);
       }
       const policyNote = /cancel/i.test(lower)
-        ? ` I have **not** cancelled it. (Orders can be cancelled before they are delivered.)`
+        ? ` I have **not** cancelled it. (There is **₹0** cancellation fee in this simulator — orders can be cancelled before they are delivered.)`
         : "";
       return finish(
         `Order **${order.orderId}** is currently **${order.status}** (ETA ~${order.estimatedEtaMinutes} min).${policyNote}`
