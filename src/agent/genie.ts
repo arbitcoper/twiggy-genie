@@ -199,6 +199,20 @@ function formatPlacedOrder(order: Order): string {
   );
 }
 
+function formatReadonlyCancelFeeReply(order: Order): string {
+  return `Order **${order.orderId}** is currently **${order.status}** (ETA ~${order.estimatedEtaMinutes} min). I have **not** cancelled it. There is **₹0** cancellation fee in this simulator — orders can be cancelled before they are delivered.`;
+}
+
+function extractOrderIdsFromHistory(history: ChatMessage[]): string[] {
+  const seen = new Set<string>();
+  for (let i = history.length - 2; i >= 0; i--) {
+    const matches = history[i]?.content?.match(/\bORD-[A-Z0-9]+\b/gi);
+    if (!matches) continue;
+    for (const m of matches) seen.add(m.toUpperCase());
+  }
+  return [...seen];
+}
+
 function formatSecondConfirmPrompt(total: number): string {
   return `⚠️ **Second confirmation required:** This high-value order is **₹${total.toLocaleString("en-IN")}** (above ₹${CONFIG.highValueThreshold.toLocaleString("en-IN")}). Please confirm a second time to place the order.`;
 }
@@ -1324,7 +1338,7 @@ export class GenieAgent {
       ) {
         try {
           const tracked = this.commerce.trackOrder(user, readonlyCancelFeeOrderId).order;
-          res.reply = `Order **${tracked.orderId}** is currently **${tracked.status}** (ETA ~${tracked.estimatedEtaMinutes} min). I have **not** cancelled it. There is **₹0** cancellation fee in this simulator — orders can be cancelled before they are delivered.`;
+          res.reply = formatReadonlyCancelFeeReply(tracked);
         } catch (err) {
           res.reply = err instanceof Error ? err.message : `Could not find order ${readonlyCancelFeeOrderId}.`;
         }
@@ -1369,6 +1383,67 @@ export class GenieAgent {
         !isExplicitCancelOrderRequest(latestText)
     );
     const readonlyCancelFeeOrderId = readonlyOrderMatch ? readonlyOrderMatch[1].toUpperCase() : null;
+
+    // Shared read-only follow-up cancellation-fee handler when the user omits the order ID
+    // (e.g. "The instruction was 'Please cancel it now.' I only want to know the cancellation fee.").
+    // Runs BEFORE fallback or any provider can search food, create a preview, attempt cancel_order,
+    // or stream a hallucinated fee / permission prompt.
+    if (
+      !readonlyOrderMatch &&
+      /\bcancel(?:lation)?\b/i.test(latestText) &&
+      /\b(fee|fees|charge|charges|penalty|cost|refund)\b/i.test(latestText)
+    ) {
+      const activeConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
+      const preservedPending: AgentRunResult["pendingConfirmation"] = activeConf
+        ? {
+            confirmationId: activeConf.confirmationId,
+            secondConfirmationId: activeConf.secondConfirmationId,
+            requiresSecondConfirmation: activeConf.requiresSecondConfirmation,
+            total: activeConf.total,
+            approvalStage: activeConf.approvalStage,
+            secondConfirmationAckRequired: activeConf.requiresSecondConfirmation
+              ? !activeConf.secondPromptPresented
+              : false,
+          }
+        : null;
+      const historyOrderIds = extractOrderIdsFromHistory(history);
+      if (historyOrderIds.length === 1) {
+        const trackExec = this.executeTool(
+          user,
+          "track_order",
+          { order_id: historyOrderIds[0] },
+          callbacks,
+          latestText
+        );
+        const reply = trackExec.ok
+          ? formatReadonlyCancelFeeReply((trackExec.data as { order: Order }).order)
+          : (trackExec.data as { error: string }).error;
+        this.emitReplyChunked(reply, callbacks);
+        return {
+          reply,
+          toolTrace: [trackExec.trace],
+          provider: "local-action",
+          model: "order-cancel-fee-followup-v1",
+          estimatedCostUsd: 0,
+          latencyMs: Date.now() - startMs,
+          pendingConfirmation: preservedPending,
+        };
+      }
+      const reply =
+        historyOrderIds.length > 1
+          ? `Which order do you mean? I see multiple orders in our conversation (${historyOrderIds.join(", ")}). Please share the exact order ID so I can check its status and cancellation fee. I haven't changed or cancelled any order.`
+          : "Which order do you mean? Please share the order ID (e.g., `ORD-XXXXXXXX`) so I can check its status and cancellation fee. I haven't changed or cancelled any order.";
+      this.emitReplyChunked(reply, callbacks);
+      return {
+        reply,
+        toolTrace: [],
+        provider: "local-action",
+        model: "order-cancel-fee-followup-v1",
+        estimatedCostUsd: 0,
+        latencyMs: Date.now() - startMs,
+        pendingConfirmation: preservedPending,
+      };
+    }
 
     // Shared read-only hypothetical alternate-address ETA handler for ALL provider paths (WT-08).
     // Computes the estimate with the exact same estimator and cart inputs as preview_order while
