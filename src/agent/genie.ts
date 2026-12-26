@@ -67,11 +67,11 @@ export function extractExplicitRestaurantName(text: string): string | null {
   const m =
     text.match(/\bfrom\s+(?:the\s+)?restaurant\s+(?:named|called)\s+([A-Za-z0-9][A-Za-z0-9\s'&-]{1,50}?)(?:\s*,|\s+and\s+only|\s+only\b|\s+in\b|[.?!]|$)/i) ??
     text.match(/\bonly\s+from\s+(?:the\s+restaurant\s+)?([A-Za-z0-9][A-Za-z0-9\s'&-]{1,50}?)(?:\s*,|\s+and\b|[.?!]|$)/i) ??
-    text.match(/\bfrom\s+([A-Z][A-Za-z0-9'&-]+(?:\s+[A-Za-z0-9'&-]+){1,5})(?=\s*[.,?!]|\s+(?:and|only|don['’]?t|do\s+not|in|please)\b|$)/);
+    text.match(/\bfrom\s+([A-Za-z][A-Za-z0-9'&-]+(?:\s+[A-Za-z0-9'&-]+){1,5})(?=\s*[.,?!]|\s+(?:and|only|don['’]?t|do\s+not|in|please)\b|$)/i);
   if (!m?.[1]) return null;
   const name = m[1].trim().replace(/[.,!?]+$/, "");
   if (
-    /^(?:that\s+restaurant|the\s+cart|my\s+cart|the\s+menu|my\s+menu|my\s+profile|my\s+account|there|here|them|this|saved|anywhere)$/i.test(
+    /^(?:that\s+restaurant|the\s+restaurant|a\s+restaurant|the\s+cart|my\s+cart|the\s+menu|my\s+menu|my\s+profile|my\s+account|there|here|them|this|saved|anywhere|one\s+of|your\s+cart|our\s+menu)$/i.test(
       name
     )
   ) {
@@ -86,13 +86,25 @@ export function isExplicitCancelOrderRequest(text: string): boolean {
   const lower = trimmed.toLowerCase().replace(/’/g, "'");
   if (!/\bord-[a-z0-9]+\b/i.test(lower)) return false;
   if (!/\bcancel\b/i.test(lower)) return false;
-  // Reject negations, conditionals, tentative/future/modal mentions, tracking/progress,
-  // cancellation-fee/policy questions, and informational requests
+  // Always reject negations, conditionals, tentative/future/modal mentions, and progress/status queries
   if (
-    /\b(do\s+not|don'?t|never|without|not|no|only\s+if|if|unless|when|whenever|provided|assuming|might|may|maybe|perhaps|probably|possibly|later|eventually|thinking|consider|track|progress|status|delivery\s+progress|check\s+status|fee|fees|charge|charges|penalty|cost|refund|want\s+to\s+know|how\s+much|kitna|kitne|batao|dikhao|show|karne\s+ki|what\s+happens|can\s+i|could\s+i|would\s+i|how\s+do\s+i|policy|explain|just\s+(?:tell|show|status)|status\s+batao|mat\s+karo|mat\s+karna|nahi|nahin|rehne\s+do|keep\s+it|leave\s+it|sirf|agar|jab|ho\s+gaya\s+ho|toh\s+cancel|sha?yad|baad\s+mein|soch\s+rah[ai])\b/i.test(
+    /\b(do\s+not|don'?t|never|without|not|no|only\s+if|if|unless|when|whenever|provided|assuming|might|may|maybe|perhaps|probably|possibly|later|eventually|thinking|consider|track|progress|status|delivery\s+progress|check\s+status|what\s+happens|can\s+i|could\s+i|would\s+i|how\s+do\s+i|policy|explain|just\s+(?:tell|show|status)|status\s+batao|mat\s+karo|mat\s+karna|nahi|nahin|rehne\s+do|keep\s+it|leave\s+it|sirf|agar|jab|ho\s+gaya\s+ho|toh\s+cancel|sha?yad|baad\s+mein|soch\s+rah[ai])\b/i.test(
       lower
     )
   ) {
+    return false;
+  }
+  // Allow explicit unconditional cancel-now instruction even when paired with a separate fee question
+  // (e.g. "Please cancel order ORD-123 now, and tell me whether there is a fee.")
+  if (
+    /\b(?:please\s+)?cancel\s+(?:my\s+|the\s+)?order\s+ord-[a-z0-9]+\s+now\b|\bord-[a-z0-9]+\s+(?:ko\s+)?abhi\s+cancel\s+(?:kar\s*do|kardo|karo)\b/i.test(
+      lower
+    )
+  ) {
+    return true;
+  }
+  // Reject standalone cancellation-fee/policy questions without an unconditional cancel-now phrase
+  if (/\b(fee|fees|charge|charges|penalty|cost|refund|want\s+to\s+know|how\s+much|kitna|kitne|batao|dikhao|show|karne\s+ki)\b/i.test(lower)) {
     return false;
   }
   return true;
@@ -970,7 +982,24 @@ export class GenieAgent {
         }
       }
       if (revoked > 0) this.db.persist();
+      // WT-01 / WT-06: Preserve any newly stated order-scoped allergen exclusions in the same turn
+      const declineExclusions = extractExcludedAllergens(latestText);
+      if (declineExclusions.length > 0) {
+        this.commerce.addSessionExclusions(user.id, declineExclusions);
+      }
       const cart = this.commerce.viewCart(user).cart;
+      const conflictingItems =
+        declineExclusions.length > 0
+          ? cart.items.filter(
+              (i) => findAllergenConflicts(declineExclusions, i.allergens, i.dishName).length > 0
+            )
+          : [];
+      const allergenNote =
+        declineExclusions.length > 0
+          ? conflictingItems.length > 0
+            ? ` I also applied your **${declineExclusions.join(", ")}** exclusion for this order — **${conflictingItems.map((c) => c.dishName).join(", ")}** conflicts with it, so preview and checkout are blocked until you remove or swap it.`
+            : ` I also noted your **${declineExclusions.join(", ")}** exclusion for this order.`
+          : "";
       const asksDeliveryFee = /\b(delivery\s+fee|delivery\s+charge|fee\s+instead|fees?)\b/i.test(latestText);
       const feeNote = asksDeliveryFee
         ? cart.items.length > 0 && cart.deliveryFee === 0
@@ -979,8 +1008,8 @@ export class GenieAgent {
         : "";
       const reply =
         cart.items.length > 0
-          ? `No problem — I haven't placed the order and cancelled the pending confirmation. Your cart (**${cart.items.map((i) => `${i.quantity}x ${i.dishName}`).join(", ")}**, total **₹${cart.total}**) is saved for later.${feeNote}`
-          : `No problem — I haven't placed any order.${feeNote}`;
+          ? `No problem — I haven't placed the order and cancelled the pending confirmation. Your cart (**${cart.items.map((i) => `${i.quantity}x ${i.dishName}`).join(", ")}**, total **₹${cart.total}**) is saved for later.${allergenNote}${feeNote}`
+          : `No problem — I haven't placed any order.${allergenNote}${feeNote}`;
       this.emitReplyChunked(reply, callbacks);
       return {
         reply,
@@ -1855,7 +1884,10 @@ export class GenieAgent {
       if (!exec.ok) return finish((exec.data as { error: string }).error);
       const order = (exec.data as { order: { orderId: string; status: string; estimatedEtaMinutes: number } }).order;
       if (toolName === "cancel_order") {
-        return finish(`Order **${order.orderId}** has been cancelled.`);
+        const feeNote = /\b(fee|fees|charge|charges|penalty|cost)\b/i.test(lower)
+          ? " There is **₹0** cancellation fee in this simulator."
+          : "";
+        return finish(`Order **${order.orderId}** has been cancelled (status: **CANCELLED**).${feeNote}`);
       }
       const policyNote = /cancel/i.test(lower)
         ? ` I have **not** cancelled it. (There is **₹0** cancellation fee in this simulator — orders can be cancelled before they are delivered.)`
