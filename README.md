@@ -191,4 +191,8 @@ This repo includes a [`render.yaml`](./render.yaml) Blueprint that deploys **bot
 
 ## AI Usage Log
 
-Built solo with AI coding assistance (Gemini in Antigravity) for scaffolding the TypeScript/Express backend, Streamable HTTP MCP server, React UI, test suite, eval runner, and documentation. All guardrail logic, dataset findings (`peanuts`/`peanut` mismatch, 8 injected descriptions, 0 open veg Biryani dishes in Pune), checkout/SSE disconnect hardening, alternate-address ETA fixes, and multi-turn eval debugging were verified with automated tests and live Render checks.
+Built solo with AI coding assistance. I used Gemini in Antigravity to scaffold the TypeScript/Express backend, Streamable HTTP MCP server, React UI, test suite, eval runner, and documentation.
+
+I used Codex for independent QA locally and on Render, including exploratory chat testing, checkout and guardrail regressions, and verification with the official MCP SDK. Codex also implemented targeted checkout fixes so preview requests create a usable confirmation without changing the cart and a provider timeout after order placement still returns the receipt with the stored order ID.
+
+All guardrail logic, dataset findings (`peanuts`/`peanut` mismatch, 8 injected descriptions, 0 open veg Biryani dishes in Pune), checkout/SSE disconnect hardening, alternate-address ETA fixes, and multi-turn eval debugging were verified with automated tests and live Render checks.
