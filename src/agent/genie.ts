@@ -1384,9 +1384,7 @@ export class GenieAgent {
       !asksCancellationFeeSubject &&
       (/\bdelivery\s+(?:fee|fees|charge|charges|cost|price)\b/i.test(latestText) ||
         /\bhow\s+much\s+(?:does|is)\s+(?:the\s+)?delivery\b/i.test(latestText)) &&
-      !/\bcancel\s+(?:my\s+|the\s+)?order\s+ord-[a-z0-9]+\s+now\b/i.test(
-        latestText.toLowerCase().replace(/’/g, "'")
-      );
+      !isExplicitCancelOrderRequest(latestText);
     const isReadonlyCancelFeeTurn = Boolean(
       readonlyOrderMatch &&
         !asksCartDeliveryFee &&
