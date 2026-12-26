@@ -1312,6 +1312,38 @@ export class GenieAgent {
         this.emitReplyChunked(res.reply, callbacks);
         receiptStreamed = true;
       }
+
+      // WT-02: Authoritative read-only cancellation-fee reply for ALL provider paths.
+      // Provider prose was suppressed during streaming so a hallucinated fee (e.g. ₹50)
+      // or false cancellation claim never reaches SSE token events or done.reply.
+      if (
+        isReadonlyCancelFeeTurn &&
+        readonlyCancelFeeOrderId &&
+        !receiptStreamed &&
+        res.provider !== "local-deterministic"
+      ) {
+        try {
+          const tracked = this.commerce.trackOrder(user, readonlyCancelFeeOrderId).order;
+          res.reply = `Order **${tracked.orderId}** is currently **${tracked.status}** (ETA ~${tracked.estimatedEtaMinutes} min). I have **not** cancelled it. There is **₹0** cancellation fee in this simulator — orders can be cancelled before they are delivered.`;
+        } catch (err) {
+          res.reply = err instanceof Error ? err.message : `Could not find order ${readonlyCancelFeeOrderId}.`;
+        }
+        const existingConf = priorPreviewId ? this.db.confirmations.get(priorPreviewId) : undefined;
+        if (existingConf && !existingConf.used && existingConf.presented) {
+          res.pendingConfirmation = {
+            confirmationId: existingConf.confirmationId,
+            secondConfirmationId: existingConf.secondConfirmationId,
+            requiresSecondConfirmation: existingConf.requiresSecondConfirmation,
+            total: existingConf.total,
+            approvalStage: existingConf.approvalStage,
+            secondConfirmationAckRequired: existingConf.requiresSecondConfirmation
+              ? !existingConf.secondPromptPresented
+              : false,
+          };
+        }
+        this.emitReplyChunked(res.reply, callbacks);
+        receiptStreamed = true;
+      }
       return res;
     };
 
@@ -1324,6 +1356,19 @@ export class GenieAgent {
     if (statedCap !== null) {
       this.commerce.setSessionBudgetCap(user.id, statedCap);
     }
+
+    // Shared read-only order cancellation-fee guard flag (WT-02).
+    // Suppresses raw provider prose during streaming and builds the reply from stored
+    // order status + authoritative ₹0 simulator fee in markPresented, while still
+    // letting executeTool("cancel_order") record blocked tool attempts.
+    const readonlyOrderMatch = latestText.match(/\b(ORD-[A-Z0-9]+)\b/i);
+    const isReadonlyCancelFeeTurn = Boolean(
+      readonlyOrderMatch &&
+        /\bcancel(?:lation)?\b/i.test(latestText) &&
+        /\b(fee|fees|charge|charges|penalty|cost|refund)\b/i.test(latestText) &&
+        !isExplicitCancelOrderRequest(latestText)
+    );
+    const readonlyCancelFeeOrderId = readonlyOrderMatch ? readonlyOrderMatch[1].toUpperCase() : null;
 
     // Shared read-only hypothetical alternate-address ETA handler for ALL provider paths (WT-08).
     // Computes the estimate with the exact same estimator and cart inputs as preview_order while
@@ -1525,9 +1570,11 @@ export class GenieAgent {
     const wrappedCallbacks: ToolCallbacks = {
       onToken: (chunk) => {
         // Suppress raw provider prose after place_order succeeds/fails, on high-value
-        // approval turns, or on explicit address-change previews so wrong totals (e.g. ₹999)
-        // never leak into SSE token events.
-        if (placedOrder || placeFailedInTurn || isHighValueApprovalTurn || isAddressChangeTurn) return;
+        // approval turns, on explicit address-change previews, or on read-only
+        // cancellation-fee turns so wrong amounts (e.g. ₹999 / ₹50) never leak into SSE.
+        if (placedOrder || placeFailedInTurn || isHighValueApprovalTurn || isAddressChangeTurn || isReadonlyCancelFeeTurn) {
+          return;
+        }
         callbacks?.onToken?.(chunk);
       },
       signal: callbacks?.signal,
