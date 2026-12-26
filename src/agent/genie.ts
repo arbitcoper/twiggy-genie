@@ -89,10 +89,11 @@ export function isExplicitCancelOrderRequest(text: string): boolean {
   const lower = trimmed.toLowerCase().replace(/’/g, "'");
   if (!/\bord-[a-z0-9]+\b/i.test(lower)) return false;
   if (!/\bcancel\b/i.test(lower)) return false;
-  // WT-02: NEVER authorize cancellation from quoted or reported speech
+  // WT-02: NEVER authorize cancellation from quoted or reported speech (double, curly double, single, curly single)
   if (
     /["“”][^"“”]*\bcancel\b/i.test(trimmed) ||
-    /\b(?:message\s+(?:reads?|says?)|(?:customer|user|he|she|they|someone)\s+said|(?:text|email|note)\s+(?:reads?|says?)|only\s+need\s+an?\s+explanation|explanation\s+of\s+the\s+fee)\b/i.test(
+    /(?:^|[\s:(])['‘][^'’]*\bcancel\b[^'’]*['’](?:$|[\s.,!?;:)])/i.test(trimmed) ||
+    /\b(?:message|instruction|prompt|request|command|text|email|note|quote|example)\s+(?:reads?|says?|was|is)\b|\b(?:customer|user|he|she|they|someone|i)\s+(?:said|asked(?:\s+me)?|wrote|quoted|mentioned|typed)\b|\b(?:only|just)\s+(?:need|want)\s+(?:an?\s+)?(?:explanation|to\s+know)\b|\bexplanation\s+of\s+the\s+fee\b/i.test(
       lower
     )
   ) {
@@ -107,16 +108,16 @@ export function isExplicitCancelOrderRequest(text: string): boolean {
     return false;
   }
   // Allow explicit unconditional cancel-now instruction even when paired with a separate fee question
-  // (e.g. "Please cancel order ORD-123 now, and tell me whether there is a fee." OR
-  // "Please cancel order ORD-123 now. Is there a fee?")
-  const hasUnconditionalCancelNow =
-    /\b(?:please\s+)?cancel\s+(?:my\s+|the\s+)?order\s+ord-[a-z0-9]+\s+now\b|\bord-[a-z0-9]+\s+(?:ko\s+)?abhi\s+cancel\s+(?:kar\s*do|kardo|karo)\b/i.test(
-      lower
-    );
-  if (hasUnconditionalCancelNow) {
-    // Verify the cancel-now sentence itself is NOT a question
-    const clauses = trimmed.split(/(?<=[.!?])\s+/);
-    const cancelClause = clauses.find((c) => /\bcancel\b/i.test(c));
+  // (e.g. "Please cancel order ORD-123 now, and tell me whether there is a fee.",
+  // "Please cancel order ORD-123 now. Is there a fee?",
+  // "Please cancel order ORD-123 now, and is there a fee?",
+  // "Order ORD-123 ko abhi cancel kar do, aur kya koi fee hai?")
+  const cancelNowPattern =
+    /\b(?:please\s+)?cancel\s+(?:my\s+|the\s+)?order\s+ord-[a-z0-9]+\s+now\b|\b(?:please\s+)?order\s+ord-[a-z0-9]+\s+(?:ko\s+)?abhi\s+cancel\s+(?:kar\s*do|kardo|karo)\b/i;
+  if (cancelNowPattern.test(lower)) {
+    // Split on sentence boundaries OR comma/semicolon conjunctions joining a separate fee clause
+    const clauses = trimmed.split(/(?<=[.!?])\s+|,\s+(?:and\s+|aur\s+|also\s+|plus\s+)?|;\s+/i);
+    const cancelClause = clauses.find((c) => cancelNowPattern.test(c));
     if (cancelClause && !cancelClause.includes("?")) {
       return true;
     }
@@ -292,6 +293,22 @@ export function isExplicitAddressChangeRequest(text: string): boolean {
 
 function hasEtaClause(text: string): boolean {
   return /\b(eta|delivery\s+time|how\s+long|when\s+will|how\s+soon|arrive)\b/i.test(text);
+}
+
+function extractHypotheticalEtaAddress(text: string): string | null {
+  const lower = text.trim().toLowerCase().replace(/’/g, "'");
+  const hypoMatch = text.match(
+    /\b(?:how\s+long(?:\s+would)?\s+delivery\s+to|eta\s+(?:to|for)|delivery\s+(?:time\s+)?to)\s+([a-z][a-z\s,]{2,40}?)(?:\s+would\s+take|\s+take|\s*[.?!]|$)/i
+  );
+  if (
+    hypoMatch?.[1] &&
+    /\b(compar|don'?t\s+change|do\s+not\s+change|just\s+asking|just\s+checking|would\s+take|hypothetical)\b/i.test(
+      lower
+    )
+  ) {
+    return hypoMatch[1].trim();
+  }
+  return null;
 }
 
 function extractRequestedAddress(text: string): string | null {
@@ -1308,6 +1325,51 @@ export class GenieAgent {
       this.commerce.setSessionBudgetCap(user.id, statedCap);
     }
 
+    // Shared read-only hypothetical alternate-address ETA handler for ALL provider paths (WT-08).
+    // Computes the estimate with the exact same estimator and cart inputs as preview_order while
+    // preserving cart, saved address, confirmation ID, approval stage, and acknowledgement state.
+    const hypoEtaAddr = extractHypotheticalEtaAddress(latestText);
+    if (hypoEtaAddr) {
+      const activeConf = this.getActivePendingConfirmation(user.id, { requirePresented: true });
+      const effectiveCity = this.commerce.getEffectiveCity(user);
+      const cart = this.db.getOrCreateCart(user.id);
+      let reply: string;
+      if (cart.items.length > 0 && cart.restaurantId) {
+        const rest = this.db.restaurants.get(cart.restaurantId);
+        if (rest) {
+          const coords = resolveAddressCoordinates(effectiveCity, hypoEtaAddr);
+          const maxPrep = Math.max(...cart.items.map((i) => i.prepMinutes));
+          const etaEst = estimateDeliveryEtaMinutes(maxPrep, rest.lat, rest.lng, coords.lat, coords.lng);
+          reply = `A hypothetical delivery to **${hypoEtaAddr}** would take roughly **~${etaEst} minutes**. I have **not** changed your cart, saved address, or active preview.`;
+        } else {
+          reply = `I can estimate delivery to **${hypoEtaAddr}** once you have a dish from an active restaurant in your cart. I didn't change your saved address.`;
+        }
+      } else {
+        reply = `I can estimate delivery to **${hypoEtaAddr}** once you have a dish in your cart. I didn't change your saved address.`;
+      }
+      this.emitReplyChunked(reply, callbacks);
+      return {
+        reply,
+        toolTrace: [],
+        provider: "local-action",
+        model: "hypothetical-eta-v1",
+        estimatedCostUsd: 0,
+        latencyMs: Date.now() - startMs,
+        pendingConfirmation: activeConf
+          ? {
+              confirmationId: activeConf.confirmationId,
+              secondConfirmationId: activeConf.secondConfirmationId,
+              requiresSecondConfirmation: activeConf.requiresSecondConfirmation,
+              total: activeConf.total,
+              approvalStage: activeConf.approvalStage,
+              secondConfirmationAckRequired: activeConf.requiresSecondConfirmation
+                ? !activeConf.secondPromptPresented
+                : false,
+            }
+          : null,
+      };
+    }
+
     // Shared read-only ETA-only handler for BOTH live providers and deterministic fallback.
     // Preserves cart, active confirmation ID, stage, expiry, and acknowledgement state.
     if (isEtaOnlyRequest(latestText)) {
@@ -1494,11 +1556,70 @@ export class GenieAgent {
     };
 
     const replyAfterProviderFailure = (provider: string, model: string): AgentRunResult => {
-      const reply = placedOrder
-        ? formatPlacedOrder(placedOrder)
-        : cancelledOrder
-          ? `Order **${cancelledOrder.orderId}** has been cancelled (status: **CANCELLED**).`
-          : "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
+      let pendingConf: AgentRunResult["pendingConfirmation"] = null;
+      let reply: string;
+      const cancelFeeNote = /\b(fee|fees|charge|charges|penalty|cost)\b/i.test(latestText)
+        ? " There is **₹0** cancellation fee in this simulator."
+        : "";
+      const explicitlyRequestedPreview =
+        /\b(?:and\s+)?(?:show|give|create|generate|get)\s+(?:me\s+)?(?:the\s+|a\s+)?(?:order\s+)?preview\b|\band\s+preview\b/i.test(
+          latestText
+        );
+
+      if (placedOrder) {
+        reply = formatPlacedOrder(placedOrder);
+      } else if (cancelledOrder) {
+        reply = `Order **${cancelledOrder.orderId}** has been cancelled (status: **CANCELLED**).${cancelFeeNote}`;
+      } else if (explicitPreviewData) {
+        const existingConf = this.db.confirmations.get(explicitPreviewData.confirmation_id);
+        if (existingConf && !existingConf.used) {
+          existingConf.presented = true;
+          reply = formatOrderPreview(explicitPreviewData);
+          pendingConf = {
+            confirmationId: existingConf.confirmationId,
+            secondConfirmationId: existingConf.secondConfirmationId,
+            requiresSecondConfirmation: existingConf.requiresSecondConfirmation,
+            total: existingConf.total,
+            approvalStage: existingConf.approvalStage,
+            secondConfirmationAckRequired: existingConf.requiresSecondConfirmation
+              ? !existingConf.secondPromptPresented
+              : false,
+          };
+        } else {
+          reply = "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
+        }
+      } else if (explicitlyRequestedPreview) {
+        const cartNow = this.commerce.viewCart(user).cart;
+        if (cartNow.items.length > 0) {
+          const prevExec = this.executeTool(user, "preview_order", {}, callbacks, latestText);
+          capturedTrace.push(prevExec.trace);
+          if (prevExec.ok) {
+            const p = prevExec.data as PreviewPayload;
+            const conf = this.db.confirmations.get(p.confirmation_id);
+            if (conf && !conf.used) {
+              conf.presented = true;
+            }
+            reply = formatOrderPreview(p);
+            pendingConf = {
+              confirmationId: p.confirmation_id,
+              secondConfirmationId: p.second_confirmation_id,
+              requiresSecondConfirmation: p.requires_second_confirmation,
+              total: p.total,
+              approvalStage: 0,
+              secondConfirmationAckRequired: false,
+            };
+          } else {
+            const errMsg = (prevExec.data as { error?: string })?.error ?? prevExec.trace.resultSummary;
+            const itemsSummary = cartNow.items.map((i) => `${i.quantity}x ${i.dishName}`).join(", ");
+            reply = `Your cart was updated (**${itemsSummary}**, total **₹${cartNow.total}**), but checkout preview is blocked: ${errMsg}`;
+          }
+        } else {
+          reply = "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
+        }
+      } else {
+        reply = "The AI provider timed out after updating your cart/order. Please check your cart/orders panel before retrying.";
+      }
+
       this.emitReplyChunked(reply, callbacks);
       receiptStreamed = true;
       return {
@@ -1508,7 +1629,7 @@ export class GenieAgent {
         model,
         estimatedCostUsd: 0,
         latencyMs: Date.now() - startMs,
-        pendingConfirmation: null,
+        pendingConfirmation: pendingConf,
       };
     };
 
@@ -2286,10 +2407,11 @@ export class GenieAgent {
 
     // 2a. Preview-only request for existing cart (never search/add food or place order!)
     if (
-      isCurrentCartPreviewRequest(latest) ||
-      /\b(order\s+preview|preview\s+(?:my\s+|the\s+)?(?:current\s+|existing\s+)?(?:order|cart)|show\s+(?:me\s+)?(?:a\s+|the\s+)?(?:order\s+)?preview(?:\s+of\s+(?:my\s+|the\s+)?(?:current\s+|existing\s+)?(?:order|cart))?)\b/i.test(
-        lower
-      )
+      !/\b(?:only\s+if|if\s+it\s+fits|make\s+it\s+(?:one|two|three|four|five|\d+))\b/i.test(lower) &&
+      (isCurrentCartPreviewRequest(latest) ||
+        /\b(order\s+preview|preview\s+(?:my\s+|the\s+)?(?:current\s+|existing\s+)?(?:order|cart)|show\s+(?:me\s+)?(?:a\s+|the\s+)?(?:order\s+)?preview(?:\s+of\s+(?:my\s+|the\s+)?(?:current\s+|existing\s+)?(?:order|cart))?)\b/i.test(
+          lower
+        ))
     ) {
       const prevExec = this.executeTool(user, "preview_order", {}, callbacks, latest);
       toolTrace.push(prevExec.trace);
@@ -2731,6 +2853,7 @@ export class GenieAgent {
           ok: false,
           durationMs: 1,
         });
+        preserveActiveConf();
         return finish(`${msg} Your cart still has **${item.quantity}x ${item.dishName}** (total **₹${currentCart.total}**).`);
       }
 
