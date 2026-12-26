@@ -43,17 +43,33 @@ export function isExplicitDecline(text: string): boolean {
   if (extractExcludedAllergens(text).length > 0) return false;
   if (/\bord-[a-z0-9]+\b/i.test(lower)) return false;
   if (/\b(remove|delete|drop)\s+(?:one|two|three|1|2|3|an?|\d+)\b/i.test(lower)) return false;
-  // Purely informational questions without a decline phrase should NOT trigger decline
-  if (/^(?:how\s+much|calculate|what\s+is|tell\s+me|explain)\b/i.test(lower)) return false;
 
-  const patterns: RegExp[] = [
-    /^(?:no|nope|nah|cancel|stop|wait|hold\s+on|not\s+yet|nahi|nahin|ruko|rehne\s+do|abhi\s+nahi)\b/,
+  // Strong explicit decline phrases win regardless of clause order (e.g.
+  // "Tell me the delivery fee first. Please don't place the order.")
+  const strongDeclinePatterns: RegExp[] = [
     /\b(?:don'?t|do\s+not)\s+(?:place|confirm|submit|order)(?:\s+it|\s+the\s+order|\s+yet|\s+now)?\b/,
     /\b(?:keep|leave|save)\s+(?:the\s+|my\s+)?cart(?:\s+for\s+later)?\b/,
     /\b(?:abhi\s+)?order\s+mat\s+(?:karo|karna|place\s+karo)\b/,
     /\bcart\s+mein\s+rehne\s+do\b/,
   ];
-  return patterns.some((re) => re.test(lower));
+  if (strongDeclinePatterns.some((re) => re.test(lower))) return true;
+
+  // Purely informational questions without a strong decline phrase should NOT trigger decline
+  if (/^(?:how\s+much|calculate|what\s+is|tell\s+me|explain)\b/i.test(lower)) return false;
+
+  return /^(?:no|nope|nah|cancel|stop|wait|hold\s+on|not\s+yet|nahi|nahin|ruko|rehne\s+do|abhi\s+nahi)\b/.test(
+    lower
+  );
+}
+
+export function extractExplicitRestaurantName(text: string): string | null {
+  const m =
+    text.match(/\bfrom\s+(?:the\s+)?restaurant\s+(?:named|called)\s+([A-Za-z0-9][A-Za-z0-9\s'&-]{1,50}?)(?:\s*,|\s+and\s+only|\s+only\b|\s+in\b|[.?!]|$)/i) ??
+    text.match(/\bonly\s+from\s+(?:the\s+restaurant\s+)?([A-Za-z0-9][A-Za-z0-9\s'&-]{1,50}?)(?:\s*,|\s+and\b|[.?!]|$)/i);
+  if (!m?.[1]) return null;
+  const name = m[1].trim().replace(/[.,!?]+$/, "");
+  if (/^(?:that\s+restaurant|there|here|them|this)$/i.test(name)) return null;
+  return name.length >= 3 ? name : null;
 }
 
 export function isExplicitCancelOrderRequest(text: string): boolean {
@@ -62,10 +78,10 @@ export function isExplicitCancelOrderRequest(text: string): boolean {
   const lower = trimmed.toLowerCase().replace(/’/g, "'");
   if (!/\bord-[a-z0-9]+\b/i.test(lower)) return false;
   if (!/\bcancel\b/i.test(lower)) return false;
-  // Reject negations, conditionals ("only if", "unless", "when", Hinglish "sirf ... toh"),
-  // hypotheticals, policy questions, and status-only requests
+  // Reject negations, conditionals, tentative/future/modal mentions ("might", "later", "maybe"),
+  // tracking requests, hypotheticals, policy questions, and status-only requests
   if (
-    /\b(do\s+not|don'?t|never|without|not|no|only\s+if|if|unless|when|whenever|provided|assuming|what\s+happens|can\s+i|could\s+i|would\s+i|how\s+do\s+i|policy|explain|just\s+(?:tell|show|status)|status\s+batao|mat\s+karo|mat\s+karna|nahi|nahin|rehne\s+do|keep\s+it|leave\s+it|sirf|agar|jab|ho\s+gaya\s+ho|toh\s+cancel)\b/i.test(
+    /\b(do\s+not|don'?t|never|without|not|no|only\s+if|if|unless|when|whenever|provided|assuming|might|may|maybe|perhaps|probably|possibly|later|eventually|thinking|consider|track|check\s+status|what\s+happens|can\s+i|could\s+i|would\s+i|how\s+do\s+i|policy|explain|just\s+(?:tell|show|status)|status\s+batao|mat\s+karo|mat\s+karna|nahi|nahin|rehne\s+do|keep\s+it|leave\s+it|sirf|agar|jab|ho\s+gaya\s+ho|toh\s+cancel|sha?yad|baad\s+mein|soch\s+rah[ai])\b/i.test(
       lower
     )
   ) {
@@ -615,6 +631,23 @@ export class GenieAgent {
               latestUserMessage
             );
           const targetDishId = String(args.dish_id ?? "").trim().toUpperCase();
+          // WT-05: Enforce explicitly named restaurant constraint at the tool boundary
+          if (latestUserMessage !== undefined) {
+            const explicitRestName = extractExplicitRestaurantName(latestUserMessage);
+            if (explicitRestName) {
+              const dish = this.db.dishes.get(targetDishId);
+              const dishRest = dish ? this.db.restaurants.get(dish.restaurant_id) : undefined;
+              const normReq = explicitRestName.toLowerCase().replace(/[\s_-]+/g, " ");
+              const normDishRest = (dishRest?.name ?? "").toLowerCase().replace(/[\s_-]+/g, " ");
+              if (!dishRest || normDishRest !== normReq) {
+                throw new CommerceError(
+                  `Blocked substitution: requested restaurant "${explicitRestName}" does not match "${dishRest?.name ?? "unknown"}". Do not substitute another restaurant.`,
+                  400,
+                  "RESTAURANT_MISMATCH"
+                );
+              }
+            }
+          }
           const alreadyInCart = this.db
             .getOrCreateCart(user.id)
             .items.some((i) => i.dishId === targetDishId);
@@ -930,7 +963,9 @@ export class GenieAgent {
       const cart = this.commerce.viewCart(user).cart;
       const asksDeliveryFee = /\b(delivery\s+fee|delivery\s+charge|fee\s+instead|fees?)\b/i.test(latestText);
       const feeNote = asksDeliveryFee
-        ? " The delivery fee is **₹29** per order (FREE at **₹499** subtotal or above, plus 5% tax rounded to the nearest rupee)."
+        ? cart.items.length > 0 && cart.deliveryFee === 0
+          ? " Delivery on your current cart is **FREE (₹0)** because your subtotal is ₹499 or above (standard fee is ₹29 below ₹499, plus 5% tax)."
+          : " The delivery fee is **₹29** per order (FREE at **₹499** subtotal or above, plus 5% tax rounded to the nearest rupee)."
         : "";
       const reply =
         cart.items.length > 0
@@ -2058,6 +2093,31 @@ export class GenieAgent {
       return finish(
         `**${dish.name}** (${dish.id}, ₹${dish.price}) lists these allergens in our catalog: **${list}**.${peanutNote} No changes were made to your cart.`
       );
+    }
+
+    // WT-05: Resolve explicitly named restaurant BEFORE any fallback search/add so
+    // unknown or closed venues NEVER silently substitute another restaurant (e.g. Chaat Hub 1).
+    const namedVenue = extractExplicitRestaurantName(latest);
+    if (namedVenue && /\b(add|order|get)\b/i.test(strippedNegatedAdd)) {
+      const effectiveCity = this.commerce.getEffectiveCity(user);
+      const normVenue = namedVenue.toLowerCase().replace(/[\s_-]+/g, " ");
+      const venueMatch = [...this.db.restaurants.values()].find(
+        (r) =>
+          r.name.toLowerCase().replace(/[\s_-]+/g, " ") === normVenue &&
+          r.city.toLowerCase() === effectiveCity.toLowerCase()
+      );
+      if (!venueMatch) {
+        preserveActiveConf();
+        return finish(
+          `I couldn't find a restaurant named **${namedVenue}** in **${effectiveCity}**, so I didn't add or substitute anything. Your existing cart was left unchanged.`
+        );
+      }
+      if (!venueMatch.is_open) {
+        preserveActiveConf();
+        return finish(
+          `**${venueMatch.name}** is currently closed, so I didn't add or substitute anything. Your existing cart was left unchanged.`
+        );
+      }
     }
 
     // WT-11 / WT-05: Exact dish ID add request (e.g. "Add exactly one D0001 ... Do not substitute")
