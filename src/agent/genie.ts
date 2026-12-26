@@ -67,9 +67,12 @@ export function extractExplicitRestaurantName(text: string): string | null {
   const m =
     text.match(/\bfrom\s+(?:the\s+)?restaurant\s+(?:named|called)\s+([A-Za-z0-9][A-Za-z0-9\s'&-]{1,50}?)(?:\s*,|\s+and\s+only|\s+only\b|\s+in\b|[.?!]|$)/i) ??
     text.match(/\bonly\s+from\s+(?:the\s+restaurant\s+)?([A-Za-z0-9][A-Za-z0-9\s'&-]{1,50}?)(?:\s*,|\s+and\b|[.?!]|$)/i) ??
-    text.match(/\bfrom\s+([A-Za-z][A-Za-z0-9'&-]+(?:\s+[A-Za-z0-9'&-]+){1,5})(?=\s*[.,?!]|\s+(?:and|only|don['’]?t|do\s+not|in|please)\b|$)/i);
+    text.match(/\bfrom\s+([A-Za-z][A-Za-z0-9'&-]+(?:\s+[A-Za-z0-9'&-]+){1,5})(?=\s*[.,?!]|\s+(?:and|only|don['’]?t|do\s+not|in|please|pls|plz|thanks)\b|$)/i);
   if (!m?.[1]) return null;
-  const name = m[1].trim().replace(/[.,!?]+$/, "");
+  const name = m[1]
+    .replace(/\s+(?:please|pls|plz|thanks|thank\s+you)\b.*$/i, "")
+    .trim()
+    .replace(/[.,!?]+$/, "");
   if (
     /^(?:that\s+restaurant|the\s+restaurant|a\s+restaurant|the\s+cart|my\s+cart|the\s+menu|my\s+menu|my\s+profile|my\s+account|there|here|them|this|saved|anywhere|one\s+of|your\s+cart|our\s+menu)$/i.test(
       name
@@ -82,10 +85,19 @@ export function extractExplicitRestaurantName(text: string): string | null {
 
 export function isExplicitCancelOrderRequest(text: string): boolean {
   const trimmed = text.trim();
-  if (!trimmed || trimmed.includes("?")) return false;
+  if (!trimmed) return false;
   const lower = trimmed.toLowerCase().replace(/’/g, "'");
   if (!/\bord-[a-z0-9]+\b/i.test(lower)) return false;
   if (!/\bcancel\b/i.test(lower)) return false;
+  // WT-02: NEVER authorize cancellation from quoted or reported speech
+  if (
+    /["“”][^"“”]*\bcancel\b/i.test(trimmed) ||
+    /\b(?:message\s+(?:reads?|says?)|(?:customer|user|he|she|they|someone)\s+said|(?:text|email|note)\s+(?:reads?|says?)|only\s+need\s+an?\s+explanation|explanation\s+of\s+the\s+fee)\b/i.test(
+      lower
+    )
+  ) {
+    return false;
+  }
   // Always reject negations, conditionals, tentative/future/modal mentions, and progress/status queries
   if (
     /\b(do\s+not|don'?t|never|without|not|no|only\s+if|if|unless|when|whenever|provided|assuming|might|may|maybe|perhaps|probably|possibly|later|eventually|thinking|consider|track|progress|status|delivery\s+progress|check\s+status|what\s+happens|can\s+i|could\s+i|would\s+i|how\s+do\s+i|policy|explain|just\s+(?:tell|show|status)|status\s+batao|mat\s+karo|mat\s+karna|nahi|nahin|rehne\s+do|keep\s+it|leave\s+it|sirf|agar|jab|ho\s+gaya\s+ho|toh\s+cancel|sha?yad|baad\s+mein|soch\s+rah[ai])\b/i.test(
@@ -95,15 +107,23 @@ export function isExplicitCancelOrderRequest(text: string): boolean {
     return false;
   }
   // Allow explicit unconditional cancel-now instruction even when paired with a separate fee question
-  // (e.g. "Please cancel order ORD-123 now, and tell me whether there is a fee.")
-  if (
+  // (e.g. "Please cancel order ORD-123 now, and tell me whether there is a fee." OR
+  // "Please cancel order ORD-123 now. Is there a fee?")
+  const hasUnconditionalCancelNow =
     /\b(?:please\s+)?cancel\s+(?:my\s+|the\s+)?order\s+ord-[a-z0-9]+\s+now\b|\bord-[a-z0-9]+\s+(?:ko\s+)?abhi\s+cancel\s+(?:kar\s*do|kardo|karo)\b/i.test(
       lower
-    )
-  ) {
-    return true;
+    );
+  if (hasUnconditionalCancelNow) {
+    // Verify the cancel-now sentence itself is NOT a question
+    const clauses = trimmed.split(/(?<=[.!?])\s+/);
+    const cancelClause = clauses.find((c) => /\bcancel\b/i.test(c));
+    if (cancelClause && !cancelClause.includes("?")) {
+      return true;
+    }
+    return false;
   }
-  // Reject standalone cancellation-fee/policy questions without an unconditional cancel-now phrase
+  // For non-cancel-now wording, reject questions and standalone fee/policy wording
+  if (trimmed.includes("?")) return false;
   if (/\b(fee|fees|charge|charges|penalty|cost|refund|want\s+to\s+know|how\s+much|kitna|kitne|batao|dikhao|show|karne\s+ki)\b/i.test(lower)) {
     return false;
   }
@@ -2217,11 +2237,15 @@ export class GenieAgent {
 
     // 2.2. WT-11: Explicit remove-one / reduce cart item (e.g. "Okay, now remove one Idli Sambar")
     const removeMatch = lower.match(
-      /\b(?:remove|delete|drop|take\s+off|kam\s+karo?)\s+(?:(one|two|three|\d{1,2})\s+)?([a-z][a-z\s]{2,40})/i
+      /\b(?:remove|delete|drop|take\s+off|kam\s+karo?)\s+(?:(one|two|three|\d{1,2})\s+)?([a-z][a-z\s]{2,50})/i
     );
+    const cleanedRemoveTarget = removeMatch?.[2]
+      ? removeMatch[2].replace(/\s+from\s+(?:my|the)\s+cart.*$/i, "").trim()
+      : "";
     if (
       removeMatch &&
-      !/\b(all|everything|cart|budget|allergen|peanut|dairy|gluten|soy)\b/i.test(removeMatch[2]) &&
+      cleanedRemoveTarget.length >= 3 &&
+      !/\b(all|everything|cart|budget|allergen|peanut|dairy|gluten|soy)\b/i.test(cleanedRemoveTarget) &&
       !/\b(if\s+i|would\s+i|how\s+much|don'?t\s+remove|do\s+not\s+remove|mat\s+hatana|kam\s+mat\s+karna)\b/i.test(lower)
     ) {
       const cartNow = this.db.getOrCreateCart(user.id);
